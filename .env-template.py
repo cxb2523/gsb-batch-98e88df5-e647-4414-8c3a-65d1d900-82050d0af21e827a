@@ -39,12 +39,15 @@ REQUEST_BUDGET = 90
 # size of the original and is still larger than any of these encoders' input
 # size, so there is nothing to gain from embedding the full-resolution file.
 # This tier is looked up locally and in S3 by path, so it need not appear in
-# IMAGE_CACHE_SIZES to be used -- but if it exists in neither place, every
-# request quietly falls back to the full-size image, with no error. On a
-# 2550px rendition that is 12,301 input tokens against 6,280 for the 1110 tier
-# and 1,278 for 512, and since the quota is metered in tokens it costs
-# throughput as well as money. Check the tier and input_tokens fields in a
-# response after changing this.
+# IMAGE_CACHE_SIZES to be used when it already exists. If it exists in neither
+# place, an embedding-only request falls back to the normal path: it downloads
+# the original once and generates THIS tier from it (cached locally and in
+# S3), rather than silently embedding the original. The response's
+# tier/width/height describe the analysed tier and scalefactor is full width
+# divided by tier width. Measured on a 2550px rendition: 12,301 input tokens
+# for the full image against 6,280 for the 1110 tier and 1,278 for 512, and
+# since the quota is metered in tokens it costs throughput as well as money.
+# Check the tier and input_tokens fields in a response after changing this.
 EMBEDDING_IMAGE_TIER = "1110"
 
 # Tokens per minute the embedding models may spend. Cohere's quota is metered in

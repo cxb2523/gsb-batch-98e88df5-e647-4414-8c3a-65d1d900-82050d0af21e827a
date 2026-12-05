@@ -549,179 +549,205 @@ def process_image(URL, services, prompt=None):
 	iiif_image = iiif.IIIFImage(URL)
 	image["status"] = iiif_image.status
 
-	if not iiif_image.is_valid():
-		time.sleep(1)
-	else:
-		image_url = iiif_image.get_full_image_url()
-
-		image["iiifbaseuri"]   = iiif_image.get_base_uri()
-		image["iiifFullImageURL"] = image_url
-
-		# A request for embeddings and nothing else does not need the original,
-		# only a scaled tier. Skipping the original turns a bulk run from
-		# terabytes of transfer into tens of gigabytes. Any other combination of
-		# services keeps the original behaviour exactly.
-		embedding_models = [m for m in EMBEDDING_MODELS if m.name in services]
-		embeddings_only = bool(embedding_models) and set(services) <= EMBEDDING_SERVICE_NAMES
-
-		if embeddings_only:
-			cached = cache.get_image(image_url, URL, cache.CACHE_DAYS, tiers=[EMBEDDING_TIER])
+	# `cached` can hold temp files produced by the lean S3 tier path. Release
+	# them on every exit route -- successful completion, a swallowed service
+	# error, an unexpected exception, or a budget timeout -- so a tier fetched
+	# to a temp file is never left behind and the local cache tree is never
+	# polluted by that path. Results from the normal path carry no temp paths.
+	cached = None
+	try:
+		if not iiif_image.is_valid():
+			time.sleep(1)
 		else:
-			cached = cache.get_image(image_url, URL, cache.CACHE_DAYS)
+			image_url = iiif_image.get_full_image_url()
 
-		logger.info("cache", extra={"status": cached["status"], "url": URL})
-		if cached["status"] != "ok":
-			logger.warning("cache_failed", extra={"url": URL})
-			image["status"] = "bad"
-			image["runtime"] = time.time() - start
-			return image
+			image["iiifbaseuri"]   = iiif_image.get_base_uri()
+			image["iiifFullImageURL"] = image_url
 
-		# The lean fetch returns only the tier it was asked for, so measurements
-		# come from whichever tier was actually analysed. scalefactor stays
-		# correct by definition: full width over the width of the analysed image.
-		analysis_tier = "full" if "full" in cached else EMBEDDING_TIER
+			# A request for embeddings and nothing else does not need the original,
+			# only a scaled tier. Skipping the original turns a bulk run from
+			# terabytes of transfer into tens of gigabytes. Any other combination of
+			# services keeps the original behaviour exactly.
+			embedding_models = [m for m in EMBEDDING_MODELS if m.name in services]
+			embeddings_only = bool(embedding_models) and set(services) <= EMBEDDING_SERVICE_NAMES
 
-		image["width"]   = cached[analysis_tier]["width"]
-		image["height"]  = cached[analysis_tier]["height"]
+			if embeddings_only:
+				cached = cache.get_image(image_url, URL, cache.CACHE_DAYS, tiers=[EMBEDDING_TIER])
+			else:
+				cached = cache.get_image(image_url, URL, cache.CACHE_DAYS)
 
-		image["widthFull"]  = iiif_image.info["width"]
-		image["heightFull"] = iiif_image.info["height"]
+			logger.info("cache", extra={"status": cached["status"], "url": URL})
+			if cached["status"] != "ok":
+				logger.warning("cache_failed", extra={"url": URL})
+				image["status"] = "bad"
+				image["runtime"] = time.time() - start
+				return image
 
-		image_scale          = iiif_image.info["width"] / image["width"]
-		image["scalefactor"] = image_scale
+			# The reported geometry and tier must describe the image that was
+			# actually analysed. For an embedding-only request that is
+			# EMBEDDING_TIER: the lean result contains only that tier, and the
+			# missing-tier fallback now generates that same tier from the
+			# original and returns it. Mixed/other requests keep using the full
+			# image exactly as before. scalefactor is always the original IIIF
+			# width divided by the width of the analysed image.
+			if embeddings_only:
+				analysis_tier = EMBEDDING_TIER if EMBEDDING_TIER in cached else next(
+					(tier for tier in cached if tier not in ("status", "_temp_paths")),
+					"full",
+				)
+			else:
+				analysis_tier = "full"
 
-		annotation_fragment_full = _make_annotation_fragment(0, 0, image["width"], image["height"])
+			image["tier"]    = analysis_tier
+			image["width"]   = cached[analysis_tier]["width"]
+			image["height"]  = cached[analysis_tier]["height"]
 
-		today = datetime.date.today().isoformat()
+			image["widthFull"]  = iiif_image.info["width"]
+			image["heightFull"] = iiif_image.info["height"]
 
-		def _is_eol(model):
-			if model.eol_date and model.eol_date <= today:
-				logger.warning("model_eol", extra={"model": model.name, "eol_date": model.eol_date})
-				image[model.name] = {"error": f"model {model.name} reached end-of-life on {model.eol_date}"}
-				return True
-			return False
+			image_scale          = iiif_image.info["width"] / image["width"]
+			image["scalefactor"] = image_scale
 
-		# ── Simple / hash / color services ──────────────────────────────────
-		if "hash" in services:
-			_t = time.time()
-			try:
-				_run_hash(image, cached["full"]["path"])
-				logger.info("service_result", extra={"service": "hash", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "hash"}, exc_info=True)
+			annotation_fragment_full = _make_annotation_fragment(0, 0, image["width"], image["height"])
 
-		if "color" in services:
-			_t = time.time()
-			try:
-				_run_color(image, cached["full"]["path"])
-				logger.info("service_result", extra={"service": "color", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "color"}, exc_info=True)
+			today = datetime.date.today().isoformat()
 
-		# ── Image embeddings ─────────────────────────────────────────────────
-		# Run serially: these models are rate limited on input tokens per minute,
-		# so the parser paces itself and extra concurrency here would only queue.
-		embedding_tier = EMBEDDING_TIER if EMBEDDING_TIER in cached else analysis_tier
-		for model in embedding_models:
-			if _is_eol(model):
-				continue
-			_t = time.time()
-			try:
-				_run_embedding(image, cached[embedding_tier]["path"], model, embedding_tier)
-				logger.info("service_result", extra={"service": model.name,
-					"status": image["embeddings"][model.name]["status"],
-					"pacing_wait_s": image["embeddings"][model.name]["pacing_wait"],
-					"runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": model.name}, exc_info=True)
+			def _is_eol(model):
+				if model.eol_date and model.eol_date <= today:
+					logger.warning("model_eol", extra={"model": model.name, "eol_date": model.eol_date})
+					image[model.name] = {"error": f"model {model.name} reached end-of-life on {model.eol_date}"}
+					return True
+				return False
 
-		# ── Structured vision services ───────────────────────────────────────
-		if clarifai.ClarifaiModel.BASE.name in services and not _is_eol(clarifai.ClarifaiModel.BASE):
-			_t = time.time()
-			try:
-				_run_clarifai(image, cached["full"]["path"],
-							  services[clarifai.ClarifaiModel.BASE.name],
-							  annotation_fragment_full,
-							  image["width"], image["height"], image_scale)
-				logger.info("service_result", extra={"service": "clarifai", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "clarifai"}, exc_info=True)
-
-		if mcsvision.MCSVisionModel.BASE.name in services and not _is_eol(mcsvision.MCSVisionModel.BASE):
-			_t = time.time()
-			try:
-				_run_microsoftvision(image, cached["full"]["path"],
-									 services[mcsvision.MCSVisionModel.BASE.name],
-									 annotation_fragment_full,
-									 image_scale, iiif_image)
-				logger.info("service_result", extra={"service": "microsoftvision", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "microsoftvision"}, exc_info=True)
-
-		if vision.GVisionModel.BASE.name in services and not _is_eol(vision.GVisionModel.BASE):
-			_t = time.time()
-			try:
-				_run_googlevision(image, cached["full"]["path"],
-								  image["width"], image["height"],
-								  image_scale, iiif_image)
-				logger.info("service_result", extra={"service": "googlevision", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "googlevision"}, exc_info=True)
-
-		if imagga.ImaggaModel.BASE.name in services and not _is_eol(imagga.ImaggaModel.BASE):
-			_t = time.time()
-			try:
-				_run_imagga(image, cached["full"]["path"],
-							services[imagga.ImaggaModel.BASE.name],
-							annotation_fragment_full,
-							image["width"], image["height"],
-							image_scale, iiif_image)
-				logger.info("service_result", extra={"service": "imagga", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "imagga"}, exc_info=True)
-
-		if aws.AWSModel.BASE.name in services and not _is_eol(aws.AWSModel.BASE):
-			_t = time.time()
-			try:
-				_run_aws_rekognition(image, cached["full"]["path"],
-									 services[aws.AWSModel.BASE.name],
-									 image["width"], image["height"],
-									 image_scale, iiif_image,
-									 annotation_fragment_full)
-				logger.info("service_result", extra={"service": "aws", "runtime_s": round(time.time() - _t, 3)})
-			except Exception:
-				logger.error("service_failed", extra={"service": "aws"}, exc_info=True)
-
-		# ── Generic LLM / vision model dispatch (parallel) ──────────────────
-		active_models = [
-			(m, c, s) for m, c, s in GENERIC_MODELS
-			if m.name in services and not _is_eol(m)
-		]
-		futures = {
-			_executor.submit(
-				_fetch_model, m, c, s, cached, prompt, annotation_fragment_full
-			): m
-			for m, c, s in active_models
-		}
-		remaining = max(0, REQUEST_BUDGET - (time.time() - start))
-		done_iter = as_completed(futures, timeout=remaining)
-		try:
-			for future in done_iter:
+			# ── Simple / hash / color services ──────────────────────────────────
+			if "hash" in services:
+				_t = time.time()
 				try:
-					name, result = future.result()
-					image[name] = result
+					_run_hash(image, cached["full"]["path"])
+					logger.info("service_result", extra={"service": "hash", "runtime_s": round(time.time() - _t, 3)})
 				except Exception:
-					model = futures[future]
-					logger.error("model_failed", extra={"model": model.name}, exc_info=True)
-		except TimeoutError:
-			timed_out = [m.name for f, m in futures.items() if not f.done()]
-			logger.warning("models_timed_out", extra={"models": timed_out, "budget_s": REQUEST_BUDGET})
-			for f in futures:
-				f.cancel()
+					logger.error("service_failed", extra={"service": "hash"}, exc_info=True)
 
-		# Drop anything the lean fetch pulled to a temp file. The cache tree has
-		# no eviction, so bulk runs must not leave images behind on disk.
-		cache.release(cached)
+			if "color" in services:
+				_t = time.time()
+				try:
+					_run_color(image, cached["full"]["path"])
+					logger.info("service_result", extra={"service": "color", "runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": "color"}, exc_info=True)
+
+			# ── Image embeddings ─────────────────────────────────────────────────
+			# Run serially: these models are rate limited on input tokens per minute,
+			# so the parser paces itself and extra concurrency here would only queue.
+			# Embedding-only requests analyse the selected tier; mixed requests keep
+			# the historical choice (configured tier if the normal cache pass built
+			# it, otherwise the full image).
+			if embeddings_only:
+				embedding_tier = analysis_tier
+			else:
+				embedding_tier = EMBEDDING_TIER if EMBEDDING_TIER in cached else analysis_tier
+			for model in embedding_models:
+				if _is_eol(model):
+					continue
+				_t = time.time()
+				try:
+					_run_embedding(image, cached[embedding_tier]["path"], model, embedding_tier)
+					logger.info("service_result", extra={"service": model.name,
+						"status": image["embeddings"][model.name]["status"],
+						"pacing_wait_s": image["embeddings"][model.name]["pacing_wait"],
+						"runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": model.name}, exc_info=True)
+
+			# ── Structured vision services ───────────────────────────────────────
+			if clarifai.ClarifaiModel.BASE.name in services and not _is_eol(clarifai.ClarifaiModel.BASE):
+				_t = time.time()
+				try:
+					_run_clarifai(image, cached["full"]["path"],
+								  services[clarifai.ClarifaiModel.BASE.name],
+								  annotation_fragment_full,
+								  image["width"], image["height"], image_scale)
+					logger.info("service_result", extra={"service": "clarifai", "runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": "clarifai"}, exc_info=True)
+
+			if mcsvision.MCSVisionModel.BASE.name in services and not _is_eol(mcsvision.MCSVisionModel.BASE):
+				_t = time.time()
+				try:
+					_run_microsoftvision(image, cached["full"]["path"],
+										 services[mcsvision.MCSVisionModel.BASE.name],
+										 annotation_fragment_full,
+										 image_scale, iiif_image)
+					logger.info("service_result", extra={"service": "microsoftvision", "runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": "microsoftvision"}, exc_info=True)
+
+			if vision.GVisionModel.BASE.name in services and not _is_eol(vision.GVisionModel.BASE):
+				_t = time.time()
+				try:
+					_run_googlevision(image, cached["full"]["path"],
+									  image["width"], image["height"],
+									  image_scale, iiif_image)
+					logger.info("service_result", extra={"service": "googlevision", "runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": "googlevision"}, exc_info=True)
+
+			if imagga.ImaggaModel.BASE.name in services and not _is_eol(imagga.ImaggaModel.BASE):
+				_t = time.time()
+				try:
+					_run_imagga(image, cached["full"]["path"],
+								services[imagga.ImaggaModel.BASE.name],
+								annotation_fragment_full,
+								image["width"], image["height"],
+								image_scale, iiif_image)
+					logger.info("service_result", extra={"service": "imagga", "runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": "imagga"}, exc_info=True)
+
+			if aws.AWSModel.BASE.name in services and not _is_eol(aws.AWSModel.BASE):
+				_t = time.time()
+				try:
+					_run_aws_rekognition(image, cached["full"]["path"],
+										 services[aws.AWSModel.BASE.name],
+										 image["width"], image["height"],
+										 image_scale, iiif_image,
+										 annotation_fragment_full)
+					logger.info("service_result", extra={"service": "aws", "runtime_s": round(time.time() - _t, 3)})
+				except Exception:
+					logger.error("service_failed", extra={"service": "aws"}, exc_info=True)
+
+			# ── Generic LLM / vision model dispatch (parallel) ──────────────────
+			active_models = [
+				(m, c, s) for m, c, s in GENERIC_MODELS
+				if m.name in services and not _is_eol(m)
+			]
+			futures = {
+				_executor.submit(
+					_fetch_model, m, c, s, cached, prompt, annotation_fragment_full
+				): m
+				for m, c, s in active_models
+			}
+			remaining = max(0, REQUEST_BUDGET - (time.time() - start))
+			done_iter = as_completed(futures, timeout=remaining)
+			try:
+				for future in done_iter:
+					try:
+						name, result = future.result()
+						image[name] = result
+					except Exception:
+						model = futures[future]
+						logger.error("model_failed", extra={"model": model.name}, exc_info=True)
+			except TimeoutError:
+				timed_out = [m.name for f, m in futures.items() if not f.done()]
+				logger.warning("models_timed_out", extra={"models": timed_out, "budget_s": REQUEST_BUDGET})
+				for f in futures:
+					f.cancel()
+	finally:
+		# Runs after the normal tail, an early cache-failure return, or any
+		# exception/timeout escaping the branch. Deletes lean temp files only;
+		# normal-path cache entries are untouched.
+		if cached is not None:
+			cache.release(cached)
 
 	image["runtime"] = time.time() - start
 	return image

@@ -60,10 +60,21 @@ def cache_names_from_url(input_url):
     return domain, basename
 
 
+def _tier_path(tier, domain, basename):
+    """Path a tier file would occupy, without creating parent directories.
+
+    The lean lookup probes this path before deciding where the image comes
+    from. Using ``_local_path`` here would mkdir the cache tree even on the
+    path where the tier is served from an S3 temp file, leaving empty
+    ``<tier>/<domain>`` directories behind and polluting the cache tree.
+    """
+    return os.path.join(_local_root, tier, domain, basename + ".jpg")
+
+
 def _local_path(tier, domain, basename):
-    folder = os.path.join(_local_root, tier, domain)
-    os.makedirs(folder, exist_ok=True)
-    return os.path.join(folder, basename + ".jpg")
+    path = _tier_path(tier, domain, basename)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
 
 
 def _s3_key(tier, domain, basename):
@@ -129,7 +140,7 @@ def _serve_tiers_without_full(domain, basename, tiers, cache_days):
     served = {"status": "ok", "_temp_paths": []}
 
     for tier in tiers:
-        local_path = _local_path(tier, domain, basename)
+        local_path = _tier_path(tier, domain, basename)
 
         if _is_fresh(local_path, cache_days):
             path = local_path
@@ -182,6 +193,67 @@ def release(cached):
         cached["_temp_paths"] = []
 
 
+def _ensure_scaled_tier(full_im, size_str, domain, basename, cache_days):
+    """Make one scaled tier exist in the cache tree and be readable.
+
+    Lookup order for the tier file: fresh local copy → fresh S3 object restored
+    into the cache tree → generate from the open full image and upload to S3.
+    A fresh-but-corrupt local file is removed and regenerated once.
+
+    Returns ``{"path", "width", "height"}`` or None if the tier could not be
+    produced. Unlike the lean path this always writes into the cache tree: it
+    is the normal generation path, used when the tier was not available lean.
+    """
+    try:
+        size = int(size_str)
+    except (TypeError, ValueError):
+        logger.warning("Skipping non-numeric cache tier %r", size_str)
+        return None
+
+    path = _local_path(size_str, domain, basename)
+
+    def _read_dims():
+        with Image.open(path) as scaled_im:
+            return scaled_im.width, scaled_im.height
+
+    if not _is_fresh(path, cache_days):
+        restored = False
+        if _s3_bucket:
+            client = _s3_client()
+            key = _s3_key(size_str, domain, basename)
+            if _s3_age_seconds(client, key) < cache_days * 86400:
+                restored = _s3_download(client, key, path)
+        if not restored:
+            scaled = full_im.copy()
+            scaled.thumbnail((size, size), Image.LANCZOS)
+            scaled.save(path)
+            scaled.close()
+            if _s3_bucket:
+                _s3_upload(_s3_client(), _s3_key(size_str, domain, basename), path)
+
+    try:
+        width, height = _read_dims()
+    except Exception:
+        logger.warning("Corrupt cached scaled image, regenerating: %s", path)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        scaled = full_im.copy()
+        scaled.thumbnail((size, size), Image.LANCZOS)
+        scaled.save(path)
+        scaled.close()
+        if _s3_bucket:
+            _s3_upload(_s3_client(), _s3_key(size_str, domain, basename), path)
+        try:
+            width, height = _read_dims()
+        except Exception:
+            logger.warning("Could not produce cache tier %s at %s", size_str, path)
+            return None
+
+    return {"path": path, "width": width, "height": height}
+
+
 def get_image(download_url, input_url, cache_days, tiers=None):
     """Download and cache all size variants. Returns a dict keyed by tier name.
 
@@ -200,6 +272,13 @@ def get_image(download_url, input_url, cache_days, tiers=None):
     image is never fetched and the result contains only those tiers — see
     _serve_tiers_without_full. Pass the result to release() afterwards. Leaving
     `tiers` as None preserves the original behaviour exactly.
+
+    If a named tier cannot be served lean (missing locally and in S3, stale, or
+    corrupt), the normal path runs: it fetches/caches the full image and then
+    *generates every named tier from it*, whether or not that tier is listed in
+    CACHE_SIZES. The result therefore always contains the requested scaled tier
+    on success; callers never have to fall back to analysing the original under
+    a scaled tier's label.
     """
     domain, basename = cache_names_from_url(input_url)
     result = {"status": "bad"}
@@ -253,31 +332,21 @@ def get_image(download_url, input_url, cache_days, tiers=None):
         result["full"] = {"path": full_path, "width": im.width, "height": im.height}
 
         # ── Scaled variants ──────────────────────────────────────────────────────
-        for size_str in CACHE_SIZES:
-            if size_str == "full":
+        # CACHE_SIZES are the tiers this deployment always maintains. Tiers the
+        # caller requested explicitly via `tiers` are added even when absent
+        # from CACHE_SIZES: the lean path already tried them first and only
+        # reaches this loop when they could not be served, so generating them
+        # here is the promised fallback (and is what makes the response geometry
+        # match the tier the embedding actually analysed).
+        variant_tiers = []
+        for size_str in list(CACHE_SIZES) + list(tiers or []):
+            if size_str == "full" or size_str in variant_tiers:
                 continue
-            size = int(size_str)
-            path = _local_path(size_str, domain, basename)
+            variant_tiers.append(size_str)
 
-            if not _is_fresh(path, cache_days):
-                restored = False
-                if _s3_bucket:
-                    client = _s3_client()
-                    if _s3_age_seconds(client, _s3_key(size_str, domain, basename)) < cache_days * 86400:
-                        restored = _s3_download(client, _s3_key(size_str, domain, basename), path)
-                if not restored:
-                    scaled = im.copy()
-                    scaled.thumbnail((size, size), Image.LANCZOS)
-                    scaled.save(path)
-                    scaled.close()
-                    if _s3_bucket:
-                        _s3_upload(_s3_client(), _s3_key(size_str, domain, basename), path)
-
-            try:
-                with Image.open(path) as scaled_im:
-                    result[size_str] = {"path": path, "width": scaled_im.width, "height": scaled_im.height}
-            except Exception:
-                logger.warning("Corrupt cached scaled image, removing: %s", path)
-                os.remove(path)
+        for size_str in variant_tiers:
+            tier_result = _ensure_scaled_tier(im, size_str, domain, basename, cache_days)
+            if tier_result is not None:
+                result[size_str] = tier_result
 
     return result

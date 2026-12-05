@@ -78,19 +78,32 @@ over a terabyte.
 
 `cache.get_image()` therefore takes an optional `tiers` argument. When a caller
 names only scaled tiers and each of them is already cached locally or in S3, the
-full-size image is never fetched and the result contains only those tiers. If any
-named tier is missing, the normal path runs instead and generates it from the
-original as usual.
+full-size image is never fetched and the result contains only those tiers. If
+any named tier is missing, stale or unreadable, the normal path runs instead:
+it fetches the original and **generates the named tier from it**, adding the
+requested tier to the variant list even when it is absent from
+`IMAGE_CACHE_SIZES`. The response's top-level `tier`/`width`/`height` and the
+embedding result's `tier` then describe that generated tier, and
+`scalefactor` stays `widthFull / analysed_width` — the request never silently
+analyses the original under a scaled tier's label.
 
-A tier pulled from S3 on that path is written to a temporary file rather than
-into the cache tree, and `cache.release()` deletes it. The cache has no eviction,
-so a long run that populated it would fill the host's disk. One consequence worth
-knowing when testing locally: a request that asks only for embeddings does not
-leave anything behind in the cache. Ask for `hash` alongside it to populate the
-tiers normally.
+A tier pulled from S3 on the lean path is written to a temporary file rather
+than into the cache tree, and `cache.release()` deletes it. `process_image`
+calls `release()` from a `finally`, so the temp file is removed on success,
+on a handled service error, on an unexpected exception and on a budget
+timeout. The cache has no eviction, so a long run that populated it would
+fill the host's disk; the lean S3 path avoids contributing to that. A tier
+already fresh on local disk is used in place and left untouched. One
+consequence worth knowing when testing locally: a request that asks only for
+embeddings and is served the tier from S3 does not leave anything behind in
+the cache (and the lean probe does not even create tier directories). Ask for
+`hash` alongside it — or request a tier that exists nowhere — to run the
+normal path, which populates the tiers in the cache tree as usual.
 
-`/extract` takes this path only when every requested service is an embedding
-model. Any other combination behaves exactly as before.
+`/extract` takes the lean path only when every requested service is an
+embedding model. Any other combination (for example `cohere-embed-v4,hash`)
+calls `get_image()` without `tiers` and behaves exactly as before: the
+full-size image is fetched and cached and the non-embedding services read it.
 
 ### S3 cache mode
 
@@ -236,14 +249,19 @@ A request for embeddings and nothing else reads only the scaled tier and never f
 
 `EMBEDDING_IMAGE_TIER` does not have to appear in `IMAGE_CACHE_SIZES`: the lean
 fetch looks the tier up locally and in S3 by path, so an existing tier is found
-whether or not this deployment is configured to generate it. What
-`IMAGE_CACHE_SIZES` governs is whether a *missing* tier gets created.
+whether or not this deployment is configured to generate it. If the named tier is
+absent from both places, the embedding-only fallback runs the normal cache path:
+it fetches the original once and generates the requested tier from it into the
+cache tree (and uploads it to S3 when configured), so that request and every
+later one analyse the configured tier — the response's top-level `tier` and the
+embedding's `tier` both name it, and `scalefactor` is the original width divided
+by that tier's width. The cold request does transfer the multi-megabyte original
+as the generation source, but it is cached and reused; the lean S3/local fast
+path avoids even that when the tier already exists.
 
-Getting it wrong is quiet rather than loud. If the named tier is absent
-everywhere, every request falls back to the full-size image — the embedding
-still succeeds, with no error and a `200` status, but it fetches a
-multi-megabyte original instead of a small rendition and bills far more tokens.
-Measured on one 2550x2550 rendition:
+The tier choice still drives embedding cost. Measured on one 2550x2550
+rendition, embedding the full image bills roughly twice the tokens of the 1110
+tier and nearly ten times the 512 tier:
 
 | Tier embedded | Input tokens |
 |---|---|
@@ -251,9 +269,10 @@ Measured on one 2550x2550 rendition:
 | `1110` | 6,280 |
 | `full` (2550px) | 12,301 |
 
-Since the quota is metered in tokens, this is a throughput cost as much as a
-money one. The only signal is the `tier` and `input_tokens` fields in the
-response, so check them after changing the setting.
+Since the quota is metered in tokens, the tier is a throughput and money
+setting as well as a quality one. After changing `EMBEDDING_IMAGE_TIER`, check
+the `tier`, `width`, `height`, `scalefactor` and `input_tokens` fields in the
+response to confirm the new tier was actually analysed.
 
 ### Adding a model
 
