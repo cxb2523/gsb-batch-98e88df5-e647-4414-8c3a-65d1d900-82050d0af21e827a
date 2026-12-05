@@ -31,6 +31,27 @@ export default class World {
         })
     }
 
+    /**
+     * Resets whatever phase the experience is currently in.
+     *
+     * - Robot alive/dead  -> pet-level reset (battery, waste, animations)
+     * - Egg hatching or robot still loading -> cancels the in-flight hatch,
+     *   disposes the robot (invalidating its pending load) and restores a
+     *   fresh egg, so no duplicate robots or leaked box materials can appear.
+     *
+     * Returns 'pet' or 'incubation' so the UI can react accordingly.
+     */
+    reset() {
+        if (this.robot?.hasSpawned() && this.robot.tamagotchiController) {
+            this.robot.tamagotchiController.reset()
+            return 'pet'
+        }
+
+        this.robot?.dispose()
+        this.box?.reset()
+        return 'incubation'
+    }
+
     update(deltaTime) {
         this.box?.update(deltaTime)
         this.robot?.update(deltaTime)

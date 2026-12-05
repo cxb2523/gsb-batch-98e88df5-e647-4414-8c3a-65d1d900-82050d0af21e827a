@@ -104,13 +104,23 @@ ui.deployButton?.addEventListener('click', () => {
 })
 
 ui.resetButton?.addEventListener('click', () => {
-    ensureController()?.reset()
-    setStatusMessage('Quick reboot complete. Keep caring!')
+    const result = experience.world?.reset()
+    if (result === 'incubation') {
+        // Hatch was still in flight (or the robot was still loading):
+        // a fresh egg is back and deploy is available again
+        if (ui.deployButton) ui.deployButton.disabled = false
+        setResetAvailability(false)
+        setStatusMessage('Incubation reset. Tap deploy to wake your bot.')
+    } else if (result === 'pet') {
+        setStatusMessage('Quick reboot complete. Keep caring!')
+    }
 })
 
 if (box) {
     box.on('boxHatching', () => {
         if (ui.deployButton) ui.deployButton.disabled = true
+        // Allow cancelling the in-flight hatch via reset
+        setResetAvailability(true)
     })
     box.on('boxHatched', () => {
         if (ui.deployButton) ui.deployButton.disabled = true

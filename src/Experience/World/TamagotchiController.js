@@ -13,12 +13,17 @@ export default class TamagotchiController {
         this.wasteObjects = []
         this.ui = window.tamagotchiUI
         this.lowPowerNotified = false
+        this.isDestroyed = false
 
         this.mixer = new THREE.AnimationMixer(this.robot.model)
         this.actions = {}
         this.activeAction = null
         this.previousAction = null
 
+        // Waste meshes share ONE geometry but each gets its own cloned
+        // material. The shared resources are released exactly once, in
+        // destroy() — never during clean/reset, so waste spawned after a
+        // reset still renders.
         this.wasteGeometry = new THREE.IcosahedronGeometry(0.35, 0)
         this.wasteMaterial = new THREE.MeshStandardMaterial({
             color: new THREE.Color('#b89682'),
@@ -141,6 +146,8 @@ export default class TamagotchiController {
     }
 
     update(deltaTime) {
+        if (this.isDestroyed) return
+
         if (this.isAlive) {
             this.batteryLevel -= this.batteryDrainRate * deltaTime
             this.syncUI()
@@ -193,14 +200,18 @@ export default class TamagotchiController {
     die() {
         this.isAlive = false
         this.lowPowerNotified = false
+        // Death also recycles waste: remove from scene and release materials
+        this.disposeWasteObjects()
         this.fadeToAction('Death', 0.5)
         this.ui?.setStatusMessage?.('Oh no! Your buddy powered down. Reset to revive')
         this.ui?.enableReset?.(true)
     }
 
     reset() {
+        if (this.isDestroyed) return
+
         this.clearWasteCreation()
-        this.clearWasteObjects()
+        this.disposeWasteObjects()
 
         this.batteryLevel = 100
         this.isAlive = true
@@ -237,6 +248,7 @@ export default class TamagotchiController {
 
     //  Starts the waste creation process with clear debug logs
     startWasteCreation() {
+        if (this.isDestroyed) return
         this.clearWasteCreation()
         this.wasteCreationInterval = setInterval(() => {
             if (this.isAlive) {
@@ -247,7 +259,7 @@ export default class TamagotchiController {
 
     // Creates a waste object with checks for overlaps and duplicates
     createWaste() {
-        if (!this.robot.model) {
+        if (this.isDestroyed || !this.robot.model) {
             return
         }
 
@@ -298,29 +310,59 @@ export default class TamagotchiController {
         this.wasteObjects.push(waste)
     }
 
-    // Clears all waste objects from the scene with logging
-    clearWasteObjects() {
-        if (this.wasteObjects.length > 0) {
-            this.wasteObjects.forEach((waste) => {
-                this.scene.remove(waste)
-                if (waste.material && typeof waste.material.dispose === 'function') {
-                    waste.material.dispose()
-                }
-            })
-            this.wasteObjects = []
+    // Single recycling path for waste: remove from the scene and dispose each
+    // waste's OWN cloned material. The shared wasteGeometry is deliberately
+    // NOT disposed here — it is released once in destroy(), so waste created
+    // after a clean/reset still renders.
+    disposeWasteObjects() {
+        if (this.wasteObjects.length === 0) {
+            return
         }
+
+        this.wasteObjects.forEach((waste) => {
+            this.scene.remove(waste)
+            if (waste.material && typeof waste.material.dispose === 'function') {
+                waste.material.dispose()
+            }
+        })
+        this.wasteObjects = []
     }
 
-    // Cleans all waste from the scene with logs
+    // Clears all waste objects from the scene (used by reset)
+    clearWasteObjects() {
+        this.disposeWasteObjects()
+    }
+
+    // Cleans all waste from the scene (used by the clean action)
     cleanWaste() {
-        if (this.wasteObjects.length > 0) {
-            this.wasteObjects.forEach((waste) => {
-                this.scene.remove(waste)
-                if (waste.material && typeof waste.material.dispose === 'function') {
-                    waste.material.dispose()
-                }
-            })
-            this.wasteObjects = []
+        this.disposeWasteObjects()
+    }
+
+    /**
+     * Tears the controller down for good: stops waste generation, recycles
+     * all waste, and releases the SHARED waste geometry and template material
+     * — the one and only place those two are disposed. Idempotent.
+     */
+    destroy() {
+        if (this.isDestroyed) return
+        this.isDestroyed = true
+
+        this.clearWasteCreation()
+        this.disposeWasteObjects()
+
+        if (this.wasteGeometry) {
+            this.wasteGeometry.dispose()
+            this.wasteGeometry = null
+        }
+
+        if (this.wasteMaterial) {
+            this.wasteMaterial.dispose()
+            this.wasteMaterial = null
+        }
+
+        if (this.mixer) {
+            this.mixer.stopAllAction()
+            this.mixer = null
         }
     }
 }

@@ -1,6 +1,18 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import EventEmitter from '../Utils/EventEmitter.js'
+import { applyPalette, disposeObject3D } from '../Utils/materials.js'
+
+// Gift-box-specific look, applied through the shared palette pipeline
+const BOX_PALETTE_CONFIG = {
+    palette: ['#ffaec9', '#ffd3ba', '#baffd8', '#b4e7ff', '#dfc4ff'],
+    lerp: 0.75,
+    metalness: { base: 0.1, add: 0.1, cap: 0.24 },
+    roughness: { base: 0.6, add: 0.04, min: 0.42, max: 0.74 },
+    emissiveScale: 0.07,
+    emissiveIntensity: 0.18,
+    flatShading: true
+}
 
 export default class Box extends EventEmitter {
     constructor({ world }) {
@@ -12,8 +24,8 @@ export default class Box extends EventEmitter {
         this.ui = window.tamagotchiUI
 
         this.loader = new GLTFLoader()
-        this.palette = ['#ffaec9', '#ffd3ba', '#baffd8', '#b4e7ff', '#dfc4ff']
         this.hatchDelay = 8000
+        this.loading = false
         this.state = {
             isHatching: false,
             hasHatched: false
@@ -26,13 +38,21 @@ export default class Box extends EventEmitter {
     }
 
     loadModel() {
+        if (this.loading || this.model) {
+            return
+        }
+
+        this.loading = true
         this.loader.load(
             'models/GiftBox/gift_loot_box_thing_wip.glb',
             (gltf) => {
+                this.loading = false
+                if (this.model) return
+
                 this.model = gltf.scene
                 this.model.scale.set(0.52, 0.52, 0.52)
                 this.model.position.set(0, 0, 0)
-                this.applyModernPalette(this.model)
+                applyPalette(this.model, BOX_PALETTE_CONFIG)
                 this.model.traverse((child) => {
                     if (!child.isMesh) return
                     child.castShadow = true
@@ -49,7 +69,7 @@ export default class Box extends EventEmitter {
                 this.animations = gltf.animations
                 this.mixer = new THREE.AnimationMixer(this.model)
 
-                if (this.experience.gui) {
+                if (this.experience.gui && !this.debugFolder) {
                     this.debugFolder = this.experience.gui.addFolder('Gift Box')
                     this.hatchButton = this.debugFolder
                         .add({ hatch: () => this.triggerAnimation() }, 'hatch')
@@ -58,6 +78,7 @@ export default class Box extends EventEmitter {
             },
             undefined,
             (error) => {
+                this.loading = false
                 console.error('Failed to load gift box model', error)
             }
         )
@@ -134,7 +155,16 @@ export default class Box extends EventEmitter {
     }
 
     onAnimationFinished() {
-        this.mixer.removeEventListener('finished', this.handleAnimationFinished)
+        // Guard against stale/duplicate 'finished' events: only a hatch that is
+        // actually in flight may complete, and only once. After reset() a late
+        // event from the old mixer must not spawn a robot or re-dispose the box.
+        if (!this.state.isHatching || this.state.hasHatched) {
+            return
+        }
+
+        if (this.mixer) {
+            this.mixer.removeEventListener('finished', this.handleAnimationFinished)
+        }
         this.state.isHatching = false
         this.state.hasHatched = true
 
@@ -166,59 +196,56 @@ export default class Box extends EventEmitter {
         this.trigger('boxHatched')
     }
 
+    /**
+     * Cancels any in-flight hatch (pending timer, running animation, sound)
+     * and restores a fresh egg so deploy can be triggered again. Safe to call
+     * at any point: before hatching, mid-animation, or after hatching.
+     */
+    reset() {
+        if (this.hatchTimer) {
+            clearTimeout(this.hatchTimer)
+            this.hatchTimer = null
+        }
+
+        if (this.hatchSoundTimer) {
+            clearTimeout(this.hatchSoundTimer)
+            this.hatchSoundTimer = null
+        }
+
+        if (this.mixer) {
+            this.mixer.removeEventListener('finished', this.handleAnimationFinished)
+            this.mixer.stopAllAction()
+            this.mixer = null
+        }
+
+        this.animations = null
+        this.state.isHatching = false
+        this.state.hasHatched = false
+
+        // Releases the egg's cloned tint materials (and geometry) exactly once
+        this.disposeModel()
+
+        if (this.hatchButton && typeof this.hatchButton.destroy === 'function') {
+            this.hatchButton.destroy()
+            this.hatchButton = null
+        }
+
+        if (this.debugFolder && typeof this.debugFolder.destroy === 'function') {
+            this.debugFolder.destroy()
+            this.debugFolder = null
+        }
+
+        this.ui?.showHatchingOverlay?.(false)
+
+        // Bring back a fresh egg so the next deploy starts from a clean state
+        this.loadModel()
+    }
+
     disposeModel() {
         if (!this.model) return
         this.scene.remove(this.model)
-        this.model.traverse((child) => {
-            if (!child.isMesh) return
-            if (child.geometry && typeof child.geometry.dispose === 'function') {
-                child.geometry.dispose()
-            }
-            if (Array.isArray(child.material)) {
-                child.material.forEach((material) => {
-                    if (material && typeof material.dispose === 'function') {
-                        material.dispose()
-                    }
-                })
-            } else {
-                if (child.material && typeof child.material.dispose === 'function') {
-                    child.material.dispose()
-                }
-            }
-        })
+        disposeObject3D(this.model)
         this.model = null
-    }
-
-    applyModernPalette(object3d) {
-        if (!object3d) return
-        let index = 0
-        object3d.traverse((child) => {
-            if (!child.isMesh || !child.material) return
-            const tintMaterial = (material) => {
-                if (!material) return material
-                const cloned = material.clone()
-                const swatch = new THREE.Color(this.palette[index % this.palette.length])
-                if (cloned.color) {
-                    cloned.color.lerp(swatch, 0.75)
-                } else {
-                    cloned.color = swatch
-                }
-                cloned.metalness = Math.min(0.24, (cloned.metalness ?? 0.1) + 0.1)
-                const roughBase = cloned.roughness ?? 0.6
-                cloned.roughness = THREE.MathUtils.clamp(roughBase + 0.04, 0.42, 0.74)
-                cloned.emissive = swatch.clone().multiplyScalar(0.07)
-                cloned.emissiveIntensity = 0.18
-                cloned.flatShading = true
-                index += 1
-                return cloned
-            }
-
-            if (Array.isArray(child.material)) {
-                child.material = child.material.map((mat) => tintMaterial(mat))
-            } else {
-                child.material = tintMaterial(child.material)
-            }
-        })
     }
 
     update(deltaTime) {

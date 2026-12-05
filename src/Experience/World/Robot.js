@@ -1,6 +1,17 @@
-import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import TamagotchiController from './TamagotchiController.js'
+import { applyPalette, disposeObject3D } from '../Utils/materials.js'
+
+// Robot-specific look, applied through the shared palette pipeline
+const ROBOT_PALETTE_CONFIG = {
+    palette: ['#ffb3ba', '#bae1ff', '#ffffba', '#baffc9', '#ffd9ba', '#e0bbff'],
+    lerp: 0.75,
+    metalness: { base: 0.08, add: 0.08, cap: 0.25 },
+    roughness: { base: 0.62, add: 0, min: 0.5, max: 0.72 },
+    emissiveScale: 0.1,
+    emissiveIntensity: 0.2,
+    flatShading: true
+}
 
 export default class Robot {
     constructor({ world }) {
@@ -10,8 +21,10 @@ export default class Robot {
         this.loader = new GLTFLoader()
 
         this.tamagotchiController = null
-        this.palette = ['#ffb3ba', '#bae1ff', '#ffffba', '#baffc9', '#ffd9ba', '#e0bbff']
         this.loading = false
+        // Incremented on every load/dispose so a stale async GLTF callback
+        // (e.g. reset while the robot is still loading) can be detected
+        this.loadToken = 0
     }
 
     hasSpawned() {
@@ -24,25 +37,30 @@ export default class Robot {
         }
 
         this.loading = true
+        const token = ++this.loadToken
         this.loader.load(
             'models/RobotExpressive/RobotExpressive.glb',
             (gltf) => {
                 this.loading = false
-                if (this.model) return
+
+                // Stale load (reset/dispose happened while loading) or a
+                // duplicate — free the freshly parsed resources immediately
+                // instead of adding a second robot to the scene
+                if (token !== this.loadToken || this.model) {
+                    disposeObject3D(gltf.scene)
+                    return
+                }
 
                 this.model = gltf.scene
                 this.model.animations = gltf.animations
                 this.model.scale.set(1.05, 1.05, 1.05)
                 this.model.position.set(0, -0.05, 0)
 
-                this.applyModernPalette(this.model)
+                applyPalette(this.model, ROBOT_PALETTE_CONFIG)
                 this.model.traverse((child) => {
                     if (!child.isMesh) return
                     child.castShadow = true
                     child.receiveShadow = true
-                    if (child.material) {
-                        child.material.flatShading = true
-                    }
                 })
 
                 this.scene.add(this.model)
@@ -59,36 +77,26 @@ export default class Robot {
         )
     }
 
-    applyModernPalette(object3d) {
-        if (!object3d) return
-        let index = 0
-        object3d.traverse((child) => {
-            if (!child.isMesh || !child.material) return
-            const assignColor = (material) => {
-                if (!material) return material
-                const cloned = material.clone()
-                const swatch = new THREE.Color(this.palette[index % this.palette.length])
-                if (cloned.color) {
-                    cloned.color.lerp(swatch, 0.75)
-                } else {
-                    cloned.color = swatch
-                }
-                cloned.metalness = Math.min(0.25, (cloned.metalness ?? 0.08) + 0.08)
-                const roughBase = cloned.roughness ?? 0.62
-                cloned.roughness = THREE.MathUtils.clamp(roughBase, 0.5, 0.72)
-                cloned.emissive = swatch.clone().multiplyScalar(0.1)
-                cloned.emissiveIntensity = 0.2
-                cloned.flatShading = true
-                index += 1
-                return cloned
-            }
+    /**
+     * Removes the robot (if spawned) and releases everything it owns:
+     * the pet controller (which disposes the shared waste geometry exactly
+     * once), the cloned tint materials and the model geometry. Any robot
+     * GLB still loading is invalidated so it can never appear later.
+     */
+    dispose() {
+        this.loadToken += 1
+        this.loading = false
 
-            if (Array.isArray(child.material)) {
-                child.material = child.material.map((mat) => assignColor(mat))
-            } else {
-                child.material = assignColor(child.material)
-            }
-        })
+        if (this.tamagotchiController) {
+            this.tamagotchiController.destroy()
+            this.tamagotchiController = null
+        }
+
+        if (this.model) {
+            this.scene.remove(this.model)
+            disposeObject3D(this.model)
+            this.model = null
+        }
     }
 
     update(deltaTime) {
