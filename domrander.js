@@ -2,6 +2,35 @@
     "use strict";
 
     class DOMRander {
+        // Decoded images keyed by absolute URL. Entries survive across
+        // renders while the URL is still referenced by the rendered tree.
+        static #imageCache = new Map();
+
+        // Transforms are temporarily disabled while measuring so their
+        // matrices are applied exactly once during painting. That makes
+        // the measure/paint phase exclusive between concurrent renders.
+        static #renderLock = Promise.resolve();
+
+        static #withRenderLock(task) {
+            const previous = this.#renderLock;
+
+            let release;
+
+            this.#renderLock = new Promise(resolve => {
+                release = resolve;
+            });
+
+            return previous
+                .catch(() => {})
+                .then(async () => {
+                    try {
+                        return await task();
+                    } finally {
+                        release();
+                    }
+                });
+        }
+
         static async toCanvas(element, options = {}) {
             if (!(element instanceof Element)) {
                 throw new TypeError("DOMRander: element must be a DOM Element");
@@ -15,48 +44,199 @@
                     ? null
                     : options.backgroundColor;
 
-            const rect = element.getBoundingClientRect();
+            // Decode every image in the subtree before drawing anything.
+            // Failures are represented as missing entries, so a broken or
+            // cross-origin image is skipped instead of aborting the render.
+            const images = await this.#prepareImages(element);
 
-            const width = Math.max(
-                1,
-                Math.ceil(rect.width)
-            );
+            // Measure every element in its layout space: transforms are
+            // temporarily disabled, then each element's matrix is applied
+            // once while drawing. This keeps images, text and nested
+            // transforms from being transformed twice by the canvas.
+            return this.#withRenderLock(async () => {
+                // The post-transform box of the root, captured before
+                // transforms are disabled so a transformed root still fits
+                // its output. Measuring inside the lock avoids observing
+                // another render's temporary transform suppression.
+                const visualRect =
+                    element.getBoundingClientRect();
 
-            const height = Math.max(
-                1,
-                Math.ceil(rect.height)
-            );
+                const transforms = this.#disableTransforms(element);
 
-            const canvas = document.createElement("canvas");
+                try {
+                    const rect = element.getBoundingClientRect();
 
-            canvas.width = Math.ceil(width * scale);
-            canvas.height = Math.ceil(height * scale);
+                    const fit = this.#fitRootBox(
+                        rect,
+                        visualRect,
+                        this.#findTransform(
+                            { transforms },
+                            element
+                        ) !== null
+                    );
 
-            canvas.style.width = `${width}px`;
-            canvas.style.height = `${height}px`;
+                    const width = fit.width;
+                    const height = fit.height;
 
-            const ctx = canvas.getContext("2d", {
-                alpha: true
+                    const offsetX = fit.offsetX;
+                    const offsetY = fit.offsetY;
+
+                    const canvas = document.createElement("canvas");
+
+                    canvas.width = Math.ceil(width * scale);
+                    canvas.height = Math.ceil(height * scale);
+
+                    canvas.style.width = `${width}px`;
+                    canvas.style.height = `${height}px`;
+
+                    const ctx = canvas.getContext("2d", {
+                        alpha: true
+                    });
+
+                    ctx.scale(scale, scale);
+
+                    if (backgroundColor !== null) {
+                        ctx.fillStyle = backgroundColor;
+                        ctx.fillRect(0, 0, width, height);
+                    }
+
+                    await this.#renderNode(
+                        element,
+                        ctx,
+                        offsetX,
+                        offsetY,
+                        {
+                            root: element,
+                            images,
+                            transforms
+                        }
+                    );
+
+                    return canvas;
+                } finally {
+                    this.#restoreTransforms(transforms);
+                }
             });
+        }
 
-            ctx.scale(scale, scale);
+        static #fitRootBox(rect, visualRect, transformed) {
+            const width = Math.max(1, rect.width);
+            const height = Math.max(1, rect.height);
 
-            if (backgroundColor !== null) {
-                ctx.fillStyle = backgroundColor;
-                ctx.fillRect(0, 0, width, height);
+            if (!transformed || !visualRect) {
+                return {
+                    width: Math.max(1, Math.ceil(width)),
+                    height: Math.max(1, Math.ceil(height)),
+                    offsetX: rect.left,
+                    offsetY: rect.top
+                };
             }
 
-            await this.#renderNode(
-                element,
-                ctx,
-                rect.left,
-                rect.top,
-                {
-                    root: element
-                }
+            // Union of the layout box and the transformed box, expressed
+            // relative to the layout origin.
+            const left = Math.min(
+                0,
+                visualRect.left - rect.left
             );
 
-            return canvas;
+            const top = Math.min(
+                0,
+                visualRect.top - rect.top
+            );
+
+            const right = Math.max(
+                width,
+                visualRect.right - rect.left
+            );
+
+            const bottom = Math.max(
+                height,
+                visualRect.bottom - rect.top
+            );
+
+            return {
+                width: Math.max(1, Math.ceil(right - left)),
+                height: Math.max(1, Math.ceil(bottom - top)),
+                offsetX: rect.left + left,
+                offsetY: rect.top + top
+            };
+        }
+
+        static #disableTransforms(root) {
+            const entries = [];
+            const byElement = new Map();
+
+            const candidates = [
+                root,
+                ...root.querySelectorAll("*")
+            ];
+
+            for (const element of candidates) {
+                if (element.nodeType !== Node.ELEMENT_NODE) {
+                    continue;
+                }
+
+                const style = getComputedStyle(element);
+
+                if (
+                    !style.transform ||
+                    style.transform === "none"
+                ) {
+                    continue;
+                }
+
+                const entry = {
+                    element,
+                    value: element.style.getPropertyValue(
+                        "transform"
+                    ),
+                    priority: element.style.getPropertyPriority(
+                        "transform"
+                    ),
+                    matrix: style.transform,
+                    origin: style.transformOrigin
+                };
+
+                entries.push(entry);
+                byElement.set(element, entry);
+
+                element.style.setProperty(
+                    "transform",
+                    "none",
+                    "important"
+                );
+            }
+
+            if (entries.length) {
+                // Force a layout so subsequent getBoundingClientRect()
+                // reads use the untransformed boxes.
+                void root.offsetWidth;
+            }
+
+            return {
+                entries,
+                byElement
+            };
+        }
+
+        static #restoreTransforms(transforms) {
+            if (!transforms) {
+                return;
+            }
+
+            for (const entry of transforms.entries) {
+                if (entry.value) {
+                    entry.element.style.setProperty(
+                        "transform",
+                        entry.value,
+                        entry.priority
+                    );
+                } else {
+                    entry.element.style.removeProperty(
+                        "transform"
+                    );
+                }
+            }
         }
 
         static async toDataURL(element, options = {}) {
@@ -101,6 +281,732 @@
                 try {
                     await document.fonts.ready;
                 } catch (_) {}
+            }
+        }
+
+        static #renderImage(
+            ctx,
+            element,
+            rect,
+            style,
+            offsetX,
+            offsetY,
+            state
+        ) {
+            const key = this.#getImageKey(element);
+
+            if (!key || !state.images) {
+                return;
+            }
+
+            const entry = state.images.get(key);
+
+            // Undecodable or cross-origin images are skipped; the rest of
+            // the tree keeps rendering.
+            if (
+                !entry ||
+                entry.status !== "ready" ||
+                !entry.image ||
+                entry.width <= 0 ||
+                entry.height <= 0
+            ) {
+                return;
+            }
+
+            const x = rect.left - offsetX;
+            const y = rect.top - offsetY;
+            const width = rect.width;
+            const height = rect.height;
+
+            if (width <= 0 || height <= 0) {
+                return;
+            }
+
+            // The bitmap occupies the content box, inside border and
+            // padding, while the clip path follows the border box.
+            const borderLeft =
+                parseFloat(style.borderLeftWidth) || 0;
+            const borderTop =
+                parseFloat(style.borderTopWidth) || 0;
+            const paddingLeft =
+                parseFloat(style.paddingLeft) || 0;
+            const paddingTop =
+                parseFloat(style.paddingTop) || 0;
+            const paddingRight =
+                parseFloat(style.paddingRight) || 0;
+            const paddingBottom =
+                parseFloat(style.paddingBottom) || 0;
+            const borderRight =
+                parseFloat(style.borderRightWidth) || 0;
+            const borderBottom =
+                parseFloat(style.borderBottomWidth) || 0;
+
+            const contentX =
+                x + borderLeft + paddingLeft;
+            const contentY =
+                y + borderTop + paddingTop;
+            const contentWidth = Math.max(
+                0,
+                width -
+                    borderLeft -
+                    borderRight -
+                    paddingLeft -
+                    paddingRight
+            );
+            const contentHeight = Math.max(
+                0,
+                height -
+                    borderTop -
+                    borderBottom -
+                    paddingTop -
+                    paddingBottom
+            );
+
+            if (contentWidth <= 0 || contentHeight <= 0) {
+                return;
+            }
+
+            const fit = style.objectFit || "fill";
+
+            const destination = this.#getObjectFitRect(
+                entry.width,
+                entry.height,
+                contentWidth,
+                contentHeight,
+                fit,
+                this.#parseObjectPosition(
+                    style.objectPosition
+                )
+            );
+
+            ctx.save();
+
+            // Clip to the rounded border box, then to the content box, so
+            // the bitmap never spills into padding or outside the border
+            // radius.
+            this.#roundedPath(
+                ctx,
+                x,
+                y,
+                width,
+                height,
+                this.#getRadii(style, rect.width, rect.height)
+            );
+
+            ctx.clip();
+
+            ctx.beginPath();
+            ctx.rect(
+                contentX,
+                contentY,
+                contentWidth,
+                contentHeight
+            );
+            ctx.clip();
+
+            const imageSmoothing =
+                style.imageRendering === "pixelated"
+                    ? false
+                    : true;
+
+            ctx.imageSmoothingEnabled = imageSmoothing;
+
+            ctx.drawImage(
+                entry.image,
+                contentX + destination.dx,
+                contentY + destination.dy,
+                destination.dw,
+                destination.dh
+            );
+
+            ctx.restore();
+        }
+
+        static #getObjectFitRect(
+            naturalWidth,
+            naturalHeight,
+            boxWidth,
+            boxHeight,
+            fit,
+            position
+        ) {
+            const containScale = Math.min(
+                boxWidth / naturalWidth,
+                boxHeight / naturalHeight
+            );
+
+            const coverScale = Math.max(
+                boxWidth / naturalWidth,
+                boxHeight / naturalHeight
+            );
+
+            if (fit === "scale-down") {
+                // CSS: whichever of none/contain results in a smaller
+                // concrete object size.
+                const useNatural =
+                    naturalWidth <= boxWidth &&
+                    naturalHeight <= boxHeight;
+
+                return useNatural
+                    ? this.#getObjectFitRect(
+                        naturalWidth,
+                        naturalHeight,
+                        boxWidth,
+                        boxHeight,
+                        "none",
+                        position
+                    )
+                    : this.#getObjectFitRect(
+                        naturalWidth,
+                        naturalHeight,
+                        boxWidth,
+                        boxHeight,
+                        "contain",
+                        position
+                    );
+            }
+
+            if (fit === "none") {
+                return {
+                    // Natural size, positioned inside the box and clipped
+                    // by the rounded box path.
+                    dx: this.#resolveOffset(
+                        position.x,
+                        boxWidth,
+                        naturalWidth
+                    ),
+                    dy: this.#resolveOffset(
+                        position.y,
+                        boxHeight,
+                        naturalHeight
+                    ),
+                    dw: naturalWidth,
+                    dh: naturalHeight
+                };
+            }
+
+            if (fit === "contain" || fit === "cover") {
+                const scale =
+                    fit === "contain"
+                        ? containScale
+                        : coverScale;
+
+                const scaledWidth = naturalWidth * scale;
+                const scaledHeight = naturalHeight * scale;
+
+                return {
+                    dx: this.#resolveOffset(
+                        position.x,
+                        boxWidth,
+                        scaledWidth
+                    ),
+                    dy: this.#resolveOffset(
+                        position.y,
+                        boxHeight,
+                        scaledHeight
+                    ),
+                    dw: scaledWidth,
+                    dh: scaledHeight
+                };
+            }
+
+            // fill (and any unknown value): stretch to the box.
+            return {
+                dx: 0,
+                dy: 0,
+                dw: boxWidth,
+                dh: boxHeight
+            };
+        }
+
+        static #resolveOffset(position, boxSize, objectSize) {
+            // object-position percentage/keyword: distribute the free
+            // space. Pixel offsets are absolute from the box edge.
+            if (position.px !== undefined) {
+                return position.px;
+            }
+
+            return (boxSize - objectSize) * position.fraction;
+        }
+
+        static #parseObjectPosition(
+            value
+        ) {
+            const parts = String(value || "50% 50%")
+                .trim()
+                .split(/\s+/)
+                .filter(Boolean);
+
+            const parseAxis = (token, axis) => {
+                const lower =
+                    String(token || "").toLowerCase();
+
+                const keywords =
+                    axis === "x"
+                        ? { left: 0, right: 1, center: 0.5 }
+                        : { top: 0, bottom: 1, center: 0.5 };
+
+                if (lower in keywords) {
+                    return { fraction: keywords[lower] };
+                }
+
+                if (token && token.endsWith("%")) {
+                    return {
+                        fraction: parseFloat(token) / 100
+                    };
+                }
+
+                if (token && token.endsWith("px")) {
+                    return { px: parseFloat(token) };
+                }
+
+                const number = parseFloat(token);
+
+                return Number.isNaN(number)
+                    ? { fraction: 0.5 }
+                    : { fraction: number };
+            };
+
+            let xToken = parts[0];
+            let yToken = parts[1];
+
+            if (yToken === undefined) {
+                // A single vertical keyword ("top"/"bottom") centres
+                // horizontally and anchors on that edge vertically.
+                const single = String(
+                    xToken || ""
+                ).toLowerCase();
+
+                if (single === "top" || single === "bottom") {
+                    yToken = xToken;
+                    xToken = "center";
+                } else {
+                    yToken = "center";
+                }
+            }
+
+            return {
+                x: parseAxis(xToken, "x"),
+                y: parseAxis(yToken, "y")
+            };
+        }
+
+        static async #prepareImages(root) {
+            const images = new Map();
+            const keys = new Set();
+            const elements = [];
+
+            const collect = element => {
+                if (element.localName !== "img") {
+                    return;
+                }
+
+                const style = getComputedStyle(element);
+
+                if (
+                    style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    parseFloat(style.opacity) === 0
+                ) {
+                    return;
+                }
+
+                const rect = element.getBoundingClientRect();
+
+                if (rect.width <= 0 || rect.height <= 0) {
+                    return;
+                }
+
+                elements.push(element);
+            };
+
+            if (root.nodeType === Node.ELEMENT_NODE) {
+                collect(root);
+
+                for (const image of root.querySelectorAll("img")) {
+                    collect(image);
+                }
+            }
+
+            await Promise.all(
+                elements.map(async element => {
+                    // Let the live <img> settle first so the layout used
+                    // for measurements matches the visible preview.
+                    const key =
+                        await this.#settleImageElement(element);
+
+                    if (!key) {
+                        return;
+                    }
+
+                    keys.add(key);
+
+                    // Prefer snapshotting the live element: its pixels are
+                    // already decoded, so no second request is made.
+                    // createImageBitmap throws for a tainted source, in
+                    // which case we fall back to a CORS-clean decode.
+                    if (this.#canDrawLiveImage(element)) {
+                        const entry =
+                            await this.#getLiveImageEntry(
+                                element,
+                                key
+                            );
+
+                        if (entry) {
+                            images.set(key, entry);
+
+                            return;
+                        }
+                    }
+
+                    const entry =
+                        await this.#getDecodedImage(key);
+
+                    if (entry) {
+                        images.set(key, entry);
+                    }
+                })
+            );
+
+            this.#pruneImageCache(keys);
+
+            return images;
+        }
+
+        static async #settleImageElement(element) {
+            let key = this.#getImageKey(element);
+
+            if (!key) {
+                return null;
+            }
+
+            await this.#waitForImageElement(element);
+
+            // Only ask for a decode once the element has a decoded
+            // candidate; decoding an image that will never load (lazy
+            // offscreen, missing src) can block indefinitely.
+            if (
+                element.complete &&
+                element.naturalWidth > 0
+            ) {
+                try {
+                    if (element.decode) {
+                        await element.decode();
+                    }
+                } catch (_) {
+                    // A broken image stays broken; the decode copy will
+                    // decide whether it can be drawn.
+                }
+            }
+
+            // src may have changed while waiting; the settled element
+            // wins so a stale URL is never drawn.
+            const settled = this.#getImageKey(element);
+
+            if (settled && settled !== key) {
+                await this.#waitForImageElement(element);
+
+                key = settled;
+            }
+
+            return key;
+        }
+
+        static #waitForImageElement(element) {
+            if (element.complete) {
+                return Promise.resolve();
+            }
+
+            // Lazy images outside the viewport may never start loading;
+            // do not block the render on them.
+            if (element.loading === "lazy") {
+                return Promise.resolve();
+            }
+
+            return new Promise(resolve => {
+                const done = () => {
+                    element.removeEventListener("load", done);
+                    element.removeEventListener("error", done);
+                    resolve();
+                };
+
+                element.addEventListener("load", done);
+                element.addEventListener("error", done);
+            });
+        }
+
+        static #getImageKey(element) {
+            const attr = element.getAttribute("src");
+            const srcset = element.getAttribute("srcset");
+
+            // With srcset the browser may pick a different candidate than
+            // the src attribute, so key off the actually selected URL.
+            // currentSrc is read after the element settles, which keeps it
+            // in sync with the chosen candidate.
+            if (
+                srcset &&
+                srcset.trim() &&
+                element.currentSrc
+            ) {
+                return element.currentSrc;
+            }
+
+            // Prefer the actual src attribute so that changing it always
+            // produces a different cache key. currentSrc can lag behind
+            // a freshly assigned src while the new source is loading.
+            if (attr && attr.trim()) {
+                return element.src;
+            }
+
+            return element.currentSrc || null;
+        }
+
+        static #canDrawLiveImage(element) {
+            return (
+                element.naturalWidth > 0 &&
+                element.naturalHeight > 0 &&
+                element.complete
+            );
+        }
+
+        static async #getLiveImageEntry(element, key) {
+            const cached = this.#imageCache.get(key);
+
+            if (cached && cached.status === "ready") {
+                return cached;
+            }
+
+            const entry = {
+                status: "loading",
+                image: null,
+                width: 0,
+                height: 0,
+                promise: null
+            };
+
+            entry.promise = (async () => {
+                try {
+                    const bitmap =
+                        await this.#snapshotImage(element);
+
+                    entry.image = bitmap;
+                    entry.width = bitmap.width;
+                    entry.height = bitmap.height;
+                    entry.status = "ready";
+
+                    return entry;
+                } catch (_) {
+                    // Snapshotting can fail (e.g. a tainted source). Drop
+                    // the entry and fall back to a CORS-clean decode.
+                    if (this.#imageCache.get(key) === entry) {
+                        this.#imageCache.delete(key);
+                    }
+
+                    return null;
+                }
+            })();
+
+            this.#imageCache.set(key, entry);
+
+            return entry.promise;
+        }
+
+        static async #snapshotImage(element) {
+            if (
+                typeof createImageBitmap !== "function"
+            ) {
+                throw new Error("DOMRander: createImageBitmap unavailable");
+            }
+
+            // ImageBitmap is cheaper to draw repeatedly than an <img>
+            // and captures the current frame of this element.
+            const bitmap = await createImageBitmap(element);
+
+            if (!bitmap || !bitmap.width || !bitmap.height) {
+                if (bitmap && bitmap.close) {
+                    bitmap.close();
+                }
+
+                throw new Error("DOMRander: empty snapshot");
+            }
+
+            // createImageBitmap can succeed for a tainted source, but
+            // drawing it would poison the output canvas. Probe a 1×1
+            // copy once; a readback failure means the bitmap is unsafe.
+            const probe = document.createElement("canvas");
+
+            probe.width = 1;
+            probe.height = 1;
+
+            const probeCtx = probe.getContext("2d");
+
+            try {
+                probeCtx.drawImage(bitmap, 0, 0, 1, 1);
+
+                // The readback itself is the test: it throws for a
+                // tainted source and succeeds otherwise.
+                probeCtx.getImageData(0, 0, 1, 1);
+            } catch (_) {
+                if (bitmap.close) {
+                    bitmap.close();
+                }
+
+                throw new Error("DOMRander: tainted snapshot");
+            }
+
+            return bitmap;
+        }
+
+        static async #getDecodedImage(key) {
+            const cached = this.#imageCache.get(key);
+
+            if (cached) {
+                return cached.promise;
+            }
+
+            const entry = {
+                status: "loading",
+                image: null,
+                width: 0,
+                height: 0,
+                promise: null
+            };
+
+            entry.promise = this.#loadImage(key)
+                .then(image => {
+                    entry.status = "ready";
+                    entry.image = image;
+                    entry.width = image.naturalWidth;
+                    entry.height = image.naturalHeight;
+
+                    return entry;
+                })
+                .catch(() => {
+                    // Remove failed entries so a later render can retry
+                    // once the resource becomes available again.
+                    if (this.#imageCache.get(key) === entry) {
+                        this.#imageCache.delete(key);
+                    }
+
+                    return null;
+                });
+
+            this.#imageCache.set(key, entry);
+
+            return entry.promise;
+        }
+
+        static #loadImage(key) {
+            return new Promise((resolve, reject) => {
+                const image = new Image();
+
+                // Only cross-origin HTTP(S) sources need a CORS request.
+                // data:, blob: and same-origin URLs are already readable
+                // without one.
+                if (this.#requiresCors(key)) {
+                    // Request a CORS-clean decode so the exported canvas
+                    // stays untainted. Sources without CORS headers fail
+                    // here and are skipped instead of poisoning the output.
+                    image.crossOrigin = "anonymous";
+                }
+
+                image.decoding = "async";
+
+                image.onload = async () => {
+                    try {
+                        if (image.decode) {
+                            await image.decode();
+                        }
+                    } catch (_) {
+                        // onload already guarantees a usable bitmap.
+                    }
+
+                    resolve(image);
+                };
+
+                image.onerror = () => {
+                    reject(
+                        new Error(
+                            `DOMRander: failed to load image ${key}`
+                        )
+                    );
+                };
+
+                image.src = key;
+            });
+        }
+
+        static #requiresCors(key) {
+            try {
+                const url = new URL(
+                    key,
+                    document.baseURI
+                );
+
+                if (
+                    url.protocol === "data:" ||
+                    url.protocol === "blob:"
+                ) {
+                    return false;
+                }
+
+                if (
+                    url.protocol === "http:" ||
+                    url.protocol === "https:"
+                ) {
+                    // Same-origin HTTP images are readable without a CORS
+                    // request; everything else must opt in so the output
+                    // canvas stays exportable.
+                    return url.origin !== location.origin;
+                }
+
+                if (url.protocol === "file:") {
+                    // Browsers give every file: resource an opaque origin,
+                    // so a local <img> can still taint the output canvas.
+                    // Require a CORS-clean decode; images that cannot be
+                    // read safely are skipped instead of poisoning export.
+                    return true;
+                }
+
+                // chrome-extension:, custom schemes: we cannot prove the
+                // bitmap is readable, so require CORS and skip the image
+                // if it fails rather than tainting the output.
+                return true;
+            } catch (_) {
+                return true;
+            }
+        }
+
+        static #pruneImageCache(liveKeys) {
+            // The cache is only ever consulted for keys collected from
+            // an image element's current src, so an entry is stale when
+            // no live <img> anywhere in the document still references it.
+            // This drops both removed elements and replaced src values.
+            const referenced = new Set(liveKeys);
+
+            if (
+                typeof document !== "undefined" &&
+                document.querySelectorAll
+            ) {
+                for (const image of document.querySelectorAll("img")) {
+                    const key = this.#getImageKey(image);
+
+                    if (key) {
+                        referenced.add(key);
+                    }
+                }
+            }
+
+            for (const [key, entry] of this.#imageCache) {
+                // Pictures currently being decoded by another render must
+                // stay so concurrent renders can share the download.
+                if (entry.status === "loading") {
+                    continue;
+                }
+
+                if (!referenced.has(key)) {
+                    this.#imageCache.delete(key);
+                }
             }
         }
 
@@ -156,13 +1062,20 @@
                 ctx.globalAlpha *= opacity;
             }
 
-            this.#applyTransform(
-                ctx,
-                element,
-                rect,
-                offsetX,
-                offsetY
-            );
+            // Transforms were disabled before measurement, so rect is
+            // the pre-transform layout box. Apply the saved matrix once.
+            const transform =
+                this.#findTransform(state, element);
+
+            if (transform) {
+                this.#applyTransform(
+                    ctx,
+                    transform,
+                    rect,
+                    offsetX,
+                    offsetY
+                );
+            }
 
             this.#renderBoxShadow(
                 ctx,
@@ -190,6 +1103,18 @@
                 offsetY
             );
 
+            if (element.localName === "img") {
+                this.#renderImage(
+                    ctx,
+                    element,
+                    rect,
+                    style,
+                    offsetX,
+                    offsetY,
+                    state
+                );
+            }
+
             const overflowHidden =
                 style.overflow === "hidden" ||
                 style.overflowX === "hidden" ||
@@ -204,7 +1129,7 @@
                     rect.top - offsetY,
                     rect.width,
                     rect.height,
-                    this.#getRadii(style)
+                    this.#getRadii(style, rect.width, rect.height)
                 );
 
                 ctx.clip();
@@ -819,7 +1744,7 @@
                 rect.top - offsetY;
 
             const radii =
-                this.#getRadii(style);
+                this.#getRadii(style, rect.width, rect.height);
 
             const backgroundColor =
                 style.backgroundColor;
@@ -1212,7 +2137,7 @@
                 rect.top - offsetY;
 
             const radii =
-                this.#getRadii(style);
+                this.#getRadii(style, rect.width, rect.height);
 
             ctx.save();
 
@@ -1335,7 +2260,7 @@
                         parsed.spread * 2,
                     rect.height -
                         parsed.spread * 2,
-                    this.#getRadii(style)
+                    this.#getRadii(style, rect.width, rect.height)
                 );
 
                 ctx.fill();
@@ -1372,41 +2297,48 @@
             };
         }
 
+        static #findTransform(state, element) {
+            if (!state.transforms) {
+                return null;
+            }
+
+            return state.transforms.byElement.get(element) || null;
+        }
+
         static #applyTransform(
             ctx,
-            element,
+            transform,
             rect,
             offsetX,
             offsetY
         ) {
-            const style =
-                getComputedStyle(element);
-
             if (
-                !style.transform ||
-                style.transform === "none"
+                !transform.matrix ||
+                transform.matrix === "none"
             ) {
                 return;
             }
 
             const matrix =
                 new DOMMatrix(
-                    style.transform
+                    transform.matrix
                 );
 
             const origin =
                 this.#parseTransformOrigin(
-                    style.transformOrigin,
+                    transform.origin,
                     rect
                 );
 
+            const baseX = rect.left - offsetX;
+            const baseY = rect.top - offsetY;
+
+            // Canvas children are painted in world coordinates. Rotate
+            // around the element's origin, then shift that entire space
+            // back so children still draw at the world position.
             ctx.translate(
-                rect.left -
-                    offsetX +
-                    origin.x,
-                rect.top -
-                    offsetY +
-                    origin.y
+                baseX + origin.x,
+                baseY + origin.y
             );
 
             ctx.transform(
@@ -1419,8 +2351,8 @@
             );
 
             ctx.translate(
-                -origin.x,
-                -origin.y
+                -baseX - origin.x,
+                -baseY - origin.y
             );
         }
 
@@ -1447,6 +2379,10 @@
                         ) * size;
                     }
 
+                    if (value.endsWith("px")) {
+                        return parseFloat(value);
+                    }
+
                     const number =
                         parseFloat(value);
 
@@ -1469,34 +2405,71 @@
             };
         }
 
-        static #getRadii(style) {
+        static #getRadii(style, width, height) {
             return {
                 topLeft:
                     this.#parseRadius(
-                        style.borderTopLeftRadius
+                        style.borderTopLeftRadius,
+                        width,
+                        height
                     ),
                 topRight:
                     this.#parseRadius(
-                        style.borderTopRightRadius
+                        style.borderTopRightRadius,
+                        width,
+                        height
                     ),
                 bottomRight:
                     this.#parseRadius(
-                        style.borderBottomRightRadius
+                        style.borderBottomRightRadius,
+                        width,
+                        height
                     ),
                 bottomLeft:
                     this.#parseRadius(
-                        style.borderBottomLeftRadius
+                        style.borderBottomLeftRadius,
+                        width,
+                        height
                     )
             };
         }
 
-        static #parseRadius(value) {
-            const number =
-                parseFloat(value);
+        static #parseRadius(value, width, height) {
+            if (!value) {
+                return 0;
+            }
 
-            return Number.isNaN(number)
-                ? 0
-                : number;
+            // A computed radius can be an ellipse pair: "horizontal vertical".
+            const parts = String(value)
+                .trim()
+                .split(/\s+/);
+
+            const resolve = (token, size) => {
+                if (!token) {
+                    return 0;
+                }
+
+                if (token.endsWith("%")) {
+                    return (parseFloat(token) / 100) * size;
+                }
+
+                const number = parseFloat(token);
+
+                return Number.isNaN(number) ? 0 : number;
+            };
+
+            const horizontal = resolve(parts[0], width || 0);
+            const vertical =
+                parts[1] !== undefined
+                    ? resolve(parts[1], height || 0)
+                    : horizontal;
+
+            // Canvas only supports circular corners in this path helper,
+            // so use the smaller axis as the drawn radius.
+            return Math.min(
+                horizontal,
+                vertical
+            );
         }
 
         static #roundedPath(

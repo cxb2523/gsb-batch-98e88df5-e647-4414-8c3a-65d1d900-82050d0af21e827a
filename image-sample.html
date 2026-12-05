@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DOMRander · Image Rendering Sample</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            background: #f4f6fa;
+            color: #1a1e24;
+            padding: 28px 20px 60px;
+        }
+
+        .wrap { max-width: 1200px; margin: 0 auto; }
+
+        h1 { font-size: 26px; font-weight: 600; margin-bottom: 4px; }
+
+        .lede { color: #4a5568; font-size: 14px; margin-bottom: 22px; }
+
+        .toolbar {
+            display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+            background: #fff; border: 1px solid #e5eaf1; border-radius: 14px;
+            padding: 14px 18px; margin-bottom: 22px;
+        }
+
+        button {
+            border: 0; border-radius: 60px; padding: 10px 22px;
+            font-size: 14px; font-weight: 500; cursor: pointer;
+            background: #111; color: #fff;
+        }
+
+        button.ghost { background: #fff; color: #1a1e24; border: 1px solid #dce2e9; }
+
+        #status { font-size: 13px; color: #475569; margin-left: auto; }
+
+        .stage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+
+        .panel { background: #fff; border: 1px solid #e5eaf1; border-radius: 16px; overflow: hidden; }
+
+        .panel h2 {
+            font-size: 12px; letter-spacing: .6px; text-transform: uppercase;
+            color: #2d3748; background: #fafbfc; border-bottom: 1px solid #eef2f7;
+            padding: 12px 18px;
+        }
+
+        .panel > .body { padding: 18px; overflow: auto; }
+
+        /* The rendered subtree. Kept off-screen-safe and self-contained. */
+        #scene {
+            width: 640px;
+            background: #ffffff;
+            padding: 18px;
+        }
+
+        #output-wrap canvas {
+            box-shadow: 0 2px 14px rgba(0, 0, 0, .06);
+            max-width: 100%;
+            height: auto;
+        }
+
+        /* -------------------- sample scene styles -------------------- */
+        .sc-row { display: flex; gap: 16px; margin-bottom: 16px; align-items: flex-start; }
+
+        .sc-cell {
+            width: 150px;
+            text-align: center;
+            font-size: 11px;
+            color: #475569;
+        }
+
+        .sc-cell img {
+            display: block;
+            width: 150px;
+            height: 96px;
+            background: #eef2f7;
+        }
+
+        .sc-label { margin-top: 6px; display: block; }
+
+        .sc-round {
+            width: 132px; height: 132px;
+            border-radius: 50%;
+            border: 4px solid #2563eb;
+        }
+
+        .sc-squircle {
+            width: 150px; height: 100px;
+            border-radius: 26px 4px 26px 4px;
+        }
+
+        .sc-faded { opacity: .45; }
+
+        .sc-rotated { transform: rotate(-8deg); }
+
+        .sc-scaled { transform: scale(.8) translateX(12px); }
+
+        .sc-target {
+            width: 120px; height: 80px;
+            border-radius: 18px;
+            border: 3px dashed #f59e0b;
+            padding: 4px;
+            background: #fffbeb;
+        }
+
+        .sc-broken {
+            width: 150px; height: 96px;
+            object-fit: cover;
+            border-radius: 10px;
+            border: 2px solid #ef4444;
+        }
+
+        .sc-inline { vertical-align: middle; width: 64px; height: 64px; border-radius: 12px; }
+
+        .sc-inline-row { font-size: 13px; color: #334155; }
+
+        .check-out {
+            display: none;
+            font-family: Consolas, monospace;
+            font-size: 12px;
+            line-height: 1.7;
+            white-space: pre-wrap;
+            background: #0f172a;
+            color: #e2e8f0;
+            border-radius: 12px;
+            padding: 16px 18px;
+            margin-bottom: 22px;
+        }
+
+        .check-out:not(:empty) { display: block; }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <h1>DOMRander · Image Rendering Sample</h1>
+    <p class="lede">
+        Open this page directly from disk (no server needed). Compare the browser preview
+        on the left with the canvas output on the right, then use <em>Save PNG</em> to check the export.
+    </p>
+
+    <div class="toolbar">
+        <button id="render">Render</button>
+        <button id="save" class="ghost">Save PNG</button>
+        <button id="burst" class="ghost">Render ×5 rapidly</button>
+        <button id="selfcheck" class="ghost">Run self-check</button>
+        <button id="swap" class="ghost">Swap cached image</button>
+        <span id="status">ready</span>
+    </div>
+
+    <pre id="check-out" class="check-out"></pre>
+
+    <div class="stage-grid">
+        <div class="panel">
+            <h2>Browser Preview (source DOM)</h2>
+            <div class="body" id="preview-wrap">
+                <!-- ---------- SCENE ---------- -->
+                <div id="scene">
+                    <!-- 0. a real raster PNG (generated at runtime as a data URL) -->
+                    <div class="sc-row">
+                        <div class="sc-cell">
+                            <img id="normal-image" style="object-fit:cover"
+                                 alt="normal raster image">
+                            <span class="sc-label">normal PNG image (200×100)</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="fit" style="object-fit: fill"
+                                 data-asset="landscape" alt="fill">
+                            <span class="sc-label">fill (200×100 → 150×96)</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="fit" style="object-fit: contain"
+                                 data-asset="landscape" alt="contain">
+                            <span class="sc-label">contain</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="fit" style="object-fit: cover"
+                                 data-asset="landscape" alt="cover">
+                            <span class="sc-label">cover</span>
+                        </div>
+                    </div>
+
+                    <!-- 1. object-fit: none + border-radius clipping -->
+                    <div class="sc-row">
+                        <div class="sc-cell">
+                            <img class="fit" style="object-fit: none"
+                                 data-asset="landscape" alt="none">
+                            <span class="sc-label">none</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="sc-round" data-asset="landscape" alt="round">
+                            <span class="sc-label">border-radius 50%</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="sc-squircle" style="object-fit: cover"
+                                 data-asset="portrait" alt="asymmetric radius">
+                            <span class="sc-label">asymmetric radius + cover</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="sc-faded" style="width:150px;height:96px;object-fit:contain"
+                                 data-asset="landscape" alt="faded">
+                            <span class="sc-label">opacity .45</span>
+                        </div>
+                    </div>
+
+                    <!-- 2. transforms + object-position + inline -->
+                    <div class="sc-row" style="align-items:center">
+                        <div class="sc-cell">
+                            <img class="sc-rotated" style="width:130px;height:90px;object-fit:cover;border-radius:12px"
+                                 data-asset="portrait" alt="rotated">
+                            <span class="sc-label">rotate(-8deg)</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="sc-target" style="object-fit:cover;object-position:right top"
+                                 data-asset="portrait" alt="object position">
+                            <span class="sc-label">cover + object-position right top</span>
+                        </div>
+                    </div>
+
+                    <div class="sc-row">
+                        <div class="sc-inline-row">
+                            <span class="sc-label" style="margin:0 0 6px;text-align:left">
+                                Inline icon inside text flow
+                            </span>
+                            <span>
+                                text before
+                                <img class="sc-inline" style="object-fit:cover"
+                                     data-asset="portrait" alt="inline">
+                                text after, baseline-aligned
+                            </span>
+                        </div>
+                    </div>
+
+                    <!-- 3. cross-origin / broken images must be skipped -->
+                    <div class="sc-row">
+                        <div class="sc-cell">
+                            <img class="sc-broken"
+                                 src="https://example.invalid/does-not-exist.png"
+                                 alt="404 host">
+                            <span class="sc-label">unreachable host (skip)</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="sc-broken"
+                                 src="data:image/svg+xml;base64,AAAA"
+                                 alt="broken data">
+                            <span class="sc-label">non-decodable (skip)</span>
+                        </div>
+                        <div class="sc-cell">
+                            <img class="sc-broken" id="swap-target"
+                                 data-asset="landscape" alt="cache swap">
+                            <span class="sc-label">cached image (swap test)</span>
+                        </div>
+                    </div>
+
+                    <p style="font-size:12px;color:#64748b;margin-top:6px">
+                        The two broken cells render as empty boxes; every other node still draws.
+                    </p>
+                </div>
+                <!-- ---------- /SCENE ---------- -->
+            </div>
+        </div>
+
+        <div class="panel">
+            <h2>Canvas Output (DOMRander)</h2>
+            <div class="body" id="output-wrap"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+    /*
+     * Build the sample bitmaps as PNG data URLs at runtime.
+     *
+     * Using data URLs keeps the page fully self-contained: it works when
+     * opened straight from disk (no web server), and the canvas stays
+     * untainted so "Save PNG" can export.
+     */
+    (function () {
+        function makePng(width, height, paint) {
+            const canvas = document.createElement("canvas");
+
+            canvas.width = width;
+            canvas.height = height;
+
+            paint(canvas.getContext("2d"));
+
+            return canvas.toDataURL("image/png");
+        }
+
+        const landscape = makePng(200, 100, function (ctx) {
+            const gradient = ctx.createLinearGradient(0, 0, 200, 100);
+
+            gradient.addColorStop(0, "#2563eb");
+            gradient.addColorStop(1, "#22d3ee");
+
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, 200, 100);
+
+            ctx.fillStyle = "#f59e0b";
+            ctx.beginPath();
+            ctx.arc(60, 50, 26, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = "#ef4444";
+            ctx.fillRect(120, 30, 44, 44);
+
+            ctx.fillStyle = "#16a34a";
+            ctx.beginPath();
+            ctx.moveTo(0, 100);
+            ctx.lineTo(50, 62);
+            ctx.lineTo(94, 100);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "11px sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("200 × 100", 100, 94);
+        });
+
+        const portrait = makePng(100, 200, function (ctx) {
+            ctx.fillStyle = "#f97316";
+            ctx.fillRect(0, 0, 100, 200);
+
+            ctx.fillStyle = "#fde68a";
+            ctx.beginPath();
+            ctx.arc(50, 46, 30, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = "#7c3aed";
+            ctx.fillRect(14, 92, 72, 82);
+
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "10px sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("100 × 200", 50, 190);
+        });
+
+        const assets = {
+            landscape,
+            portrait
+        };
+
+        for (const image of document.querySelectorAll("[data-asset]")) {
+            const key = image.getAttribute("data-asset");
+
+            if (assets[key]) {
+                image.src = assets[key];
+            }
+        }
+
+        const normal = document.getElementById("normal-image");
+
+        if (normal) {
+            normal.src = landscape;
+        }
+
+        // Hand the swap test a second, visually distinct bitmap.
+        window.__sampleAssets = {
+            landscape,
+            portrait,
+            alternate: makePng(120, 120, function (ctx) {
+                ctx.fillStyle = "#0f766e";
+                ctx.fillRect(0, 0, 120, 120);
+                ctx.fillStyle = "#facc15";
+                ctx.beginPath();
+                ctx.arc(60, 60, 34, 0, Math.PI * 2);
+                ctx.fill();
+            })
+        };
+    })();
+</script>
+<script src="domrander.js"></script>
+<script src="image-sample.js"></script>
+<script src="image-sample-check.js"></script>
+</body>
+</html>

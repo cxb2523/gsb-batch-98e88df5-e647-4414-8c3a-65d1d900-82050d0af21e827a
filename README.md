@@ -13,6 +13,10 @@
 ## Features
 
 * HTML to Canvas rendering
+* Image rendering (`<img>`)
+* `object-fit`: `fill`, `contain`, `cover`, `none`, `scale-down`
+* `object-position` (keywords, percentages and pixels)
+* Image clipping with `border-radius`
 * Persian and Arabic text support
 * RTL and LTR text direction
 * Mixed RTL/LTR content
@@ -32,6 +36,7 @@
 * Browser-based
 * Simple API
 * Built-in playground for testing
+* Image sample page with a built-in self-check
 
 ## Why DOMRander?
 
@@ -134,6 +139,94 @@ These examples are useful for testing:
 </p>
 
 Screenshots from the App UI and Export Output
+
+## Images
+
+`<img>` elements are rendered with their decoded bitmap, clipped to the
+element's `border-radius` and honouring `object-fit` / `object-position`.
+
+```html
+<img
+    src="photo.jpg"
+    style="
+        width: 320px;
+        height: 200px;
+        object-fit: cover;
+        object-position: right top;
+        border-radius: 18px;
+        opacity: .8;
+        transform: rotate(-4deg);
+    ">
+```
+
+Supported `object-fit` values:
+
+| Value | Behaviour |
+| --- | --- |
+| `fill` | Stretch to the content box (default) |
+| `contain` | Fit inside, letterbox the rest |
+| `cover` | Fill the box, crop the overflow |
+| `none` | Natural size, centred and clipped |
+| `scale-down` | `none` or `contain`, whichever is smaller |
+
+`object-position` accepts keywords (`left`, `center`, `right`, `top`,
+`bottom`), percentages and pixel offsets.
+
+Element `opacity` and `transform` are applied to the image as well.
+
+### Image loading
+
+* All images are decoded before drawing starts.
+* Images the browser cannot make readable (cross-origin sources without
+  CORS headers, missing files, undecodable data) are **skipped**. The rest
+  of the tree still renders and the output canvas stays exportable.
+* Decoded results are cached by absolute URL and reused across renders,
+  so the same image is not downloaded again. The cache entry is dropped
+  when no live `<img>` references that URL anymore (the element was
+  removed or its `src` changed), so an old bitmap is never drawn.
+
+## Image sample page
+
+`image-sample.html` is a self-contained page you can open directly from
+disk (no server required). It exercises:
+
+* a normal raster image
+* every `object-fit` value
+* `border-radius` clipping, `opacity` and `transform`
+* `object-position`
+* an unreachable host and a non-decodable image (both skipped)
+* an image that can be swapped to test cache invalidation
+* Save PNG and a rapid multi-click Render burst
+
+Open `image-sample.html` in a browser and click **Run self-check** to
+execute pixel-level assertions.
+
+### How to verify the export
+
+1. Open `image-sample.html` in Chrome, Edge or Firefox.
+2. Compare **Browser Preview** (left) with **DOMRander Output** (right).
+   * `fill` stretches the 200×100 image to 150×96 (circle becomes an
+     ellipse).
+   * `contain` leaves white letterboxing above/below.
+   * `cover` fills the box and crops the sides.
+   * `none` shows the image at its natural size, cropped.
+   * The 50% radius cell is a perfect circle; its corners are background.
+   * The `.45` opacity cell is visibly washed out.
+   * The `rotate(-8deg)` cell is tilted once — not sheared or doubled.
+   * The two broken cells are empty, but the yellow “tail” bar below them
+     still renders.
+3. Click **Render ×5 rapidly**: the status line reports
+   `only 1 of 5 published`, and the output panel holds a single canvas
+   (the newest one).
+4. Click **Save PNG**, open the downloaded file, and confirm it matches
+   the right-hand canvas — including the images. If you then edit the
+   scene or press **Swap cached image**, Save PNG must export the
+   updated result, not the previous canvas.
+5. Click **Run self-check** for the automated report (all rows should be
+    `✓`).
+
+To confirm image caching, open DevTools → Network, render twice, and
+observe that no second image request is issued for an unchanged URL.
 
 ## API
 
@@ -270,6 +363,9 @@ DOMRander/
 ├── index.html
 ├── app.js
 ├── domrander.js
+├── image-sample.html
+├── image-sample.js
+├── image-sample-check.js
 ├── LICENSE
 └── README.md
 ```
@@ -285,6 +381,8 @@ For text rendering, it uses browser layout information instead of treating every
 This is particularly important for scripts such as Persian and Arabic where characters can change their shape depending on their position and surrounding characters.
 
 The renderer also uses browser font information and waits for document fonts before starting the rendering process.
+
+For images, it waits for the live `<img>` elements to load and decode, then records the decoded bitmap for each absolute URL. Element `opacity` and `transform` are applied to the image at draw time, and the bitmap is clipped to the element's rounded border box.
 
 ## Current Scope
 
@@ -307,6 +405,9 @@ DOMRander version 1.0.0 focuses on the following rendering capabilities:
 * Opacity
 * Transforms
 * Basic clipping
+* Images
+* `object-fit` / `object-position`
+* Image caching
 * Canvas output
 * PNG export
 * Data URL output
@@ -316,7 +417,6 @@ DOMRander version 1.0.0 focuses on the following rendering capabilities:
 
 Possible future improvements include:
 
-* Image rendering
 * Pseudo-elements
 * `::before` and `::after`
 * Input rendering
