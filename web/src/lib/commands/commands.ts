@@ -29,6 +29,8 @@ export interface Command {
 export interface CommandContext {
 	share: () => Promise<string>;
 	fitToContent: () => void;
+	/** Composite the canvas layers into a PNG and download it. */
+	exportPng: () => void;
 }
 
 export function buildCommands(app: App, context: CommandContext): Command[] {
@@ -295,6 +297,14 @@ export function buildCommands(app: App, context: CommandContext): Command[] {
 			shortcut: 'Ctrl+O',
 			keywords: ['load', 'import', 'json'],
 			run: () => openFromFile(app)
+		},
+		{
+			id: 'export-png',
+			label: 'Export canvas as PNG',
+			group: 'File',
+			keywords: ['png', 'image', 'picture', 'bitmap', 'download', 'export', 'screenshot', 'canvas'],
+			description: 'Composite the grid, schematic, live overlay and tool feedback into one image',
+			run: () => context.exportPng()
 		},
 		{
 			id: 'share',

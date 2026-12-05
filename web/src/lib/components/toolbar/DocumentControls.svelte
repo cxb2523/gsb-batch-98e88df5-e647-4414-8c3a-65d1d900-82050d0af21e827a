@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Eraser, FileDown, FolderOpen, ListOrdered, Redo2, Share2, Undo2 } from '@lucide/svelte';
+	import { Eraser, FileDown, FolderOpen, ImageDown, ListOrdered, Redo2, Share2, Undo2 } from '@lucide/svelte';
 	import { Button, Menu, MenuItem, MenuSeparator, Select, ToolbarSeparator } from '$lib/ui';
 	import { SYMBOL_STANDARDS } from '$lib/schematic/symbols';
 	import { clearAndReport, copyStepsAndReport, openFromFile, saveToFile, shareAndReport } from '$lib/document';
@@ -12,9 +12,11 @@
 		 * learn that it now continues the link.
 		 */
 		share: () => Promise<string>;
+		/** Composite the canvas layers into a PNG and download it. */
+		exportPng: () => void;
 	};
 
-	let { share }: Props = $props();
+	let { share, exportPng }: Props = $props();
 
 	const empty = $derived(app.schematic.instances.length === 0 && app.schematic.wires.length === 0);
 </script>
@@ -67,6 +69,9 @@
 <Menu label="File">
 	<MenuItem onAction={() => saveToFile(app)} shortcut="Ctrl+S"><FileDown /> Save to file</MenuItem>
 	<MenuItem onAction={() => openFromFile(app)} shortcut="Ctrl+O"><FolderOpen /> Open file…</MenuItem>
+	<MenuItem onAction={exportPng} title="Composite the canvas layers into a PNG at the screen resolution">
+		<ImageDown /> Export PNG…
+	</MenuItem>
 	<MenuSeparator />
 	<MenuItem
 		onAction={() => copyStepsAndReport(app)}

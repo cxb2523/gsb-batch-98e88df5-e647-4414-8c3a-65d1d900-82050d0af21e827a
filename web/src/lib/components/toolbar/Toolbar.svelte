@@ -4,6 +4,7 @@
 		Eraser,
 		FileDown,
 		FolderOpen,
+		ImageDown,
 		ListOrdered,
 		Redo2,
 		Search,
@@ -22,9 +23,11 @@
 		share: () => Promise<string>;
 		/** Open the command palette. */
 		onFind: () => void;
+		/** Export the canvas layers as a PNG download. */
+		exportPng: () => void;
 	};
 
-	let { share, onFind }: Props = $props();
+	let { share, onFind, exportPng }: Props = $props();
 </script>
 
 <!--
@@ -88,7 +91,7 @@
 		<span class="contents narrow:hidden"><ToolbarSeparator /></span>
 
 		<div class="contents narrow:hidden">
-			<DocumentControls {share} />
+			<DocumentControls {share} {exportPng} />
 		</div>
 	</div>
 
@@ -101,6 +104,7 @@
 			<MenuItem onAction={() => shareAndReport(app, share)}><Share2 /> Copy link</MenuItem>
 			<MenuItem onAction={() => saveToFile(app)}><FileDown /> Save to file</MenuItem>
 			<MenuItem onAction={() => openFromFile(app)}><FolderOpen /> Open file…</MenuItem>
+			<MenuItem onAction={exportPng}><ImageDown /> Export PNG…</MenuItem>
 			<MenuItem onAction={() => copyStepsAndReport(app)}><ListOrdered /> Copy edit steps</MenuItem>
 			<MenuSeparator />
 			<MenuItem onAction={() => app.undo()}><Undo2 /> Undo</MenuItem>

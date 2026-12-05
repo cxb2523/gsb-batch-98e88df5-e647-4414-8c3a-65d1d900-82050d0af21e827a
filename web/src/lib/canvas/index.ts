@@ -10,7 +10,7 @@
 
 export * from './geometry';
 export { Viewport, type ViewportState, type ViewportLimits } from './viewport';
-export { LayeredSurface, type SurfaceSize } from './surface';
+export { LayeredSurface, exportPng, type SurfaceSize, type SurfacePng } from './surface';
 export { Painter, type StrokeStyle, type FillStyle, type TextStyle } from './painter';
 export { Scene, type SceneItem } from './scene';
 export { SnapIndex, type SnapKind, type SnapPoint, type SnapSegment, type SnapTarget } from './snap';

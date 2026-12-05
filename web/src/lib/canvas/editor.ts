@@ -193,6 +193,32 @@ export class CanvasEditor {
 		this.invalidate(...this.options.layers);
 	}
 
+	/**
+	 * Export the current layered canvas as one PNG Blob.
+	 *
+	 * Any layer waiting for its next animation frame is painted first through
+	 * the ordinary render path, so the file contains the drawing the user is
+	 * looking at rather than the previous frame. The composite itself runs on
+	 * a detached offscreen inside {@link LayeredSurface}; neither the live
+	 * layers nor their transforms are changed, and the editor keeps painting
+	 * normally afterwards. Resolves to `null` when the editor/surface is gone
+	 * or export is unavailable.
+	 */
+	async exportPng(): Promise<Blob | null> {
+		const result = await this.exportPngSnapshot();
+		return result?.blob ?? null;
+	}
+
+	/**
+	 * Like {@link exportPng}, but also reports the output pixel dimensions and
+	 * dpr of the trigger-moment snapshot, for the UI's success report.
+	 */
+	async exportPngSnapshot() {
+		if (this.disposed) return null;
+		this.paintNow();
+		return this.surface.exportPngSnapshot();
+	}
+
 	private schedule(): void {
 		if (this.frame !== null || this.dirty.size === 0) return;
 		this.frame = requestAnimationFrame(() => {

@@ -381,7 +381,7 @@
 	style:--right-width="{layout.right}px"
 	style:--scope-height="{layout.scope}px"
 >
-	<div class="top"><Toolbar {share} onFind={() => (finding = true)} /></div>
+	<div class="top"><Toolbar {share} onFind={() => (finding = true)} exportPng={() => schematic?.exportPng()} /></div>
 
 	{#if app.notice}
 		<div class="banner warn" role="alert">
@@ -489,7 +489,11 @@
 
 <CommandPalette
 	bind:open={finding}
-	context={{ share, fitToContent: () => schematic?.fitToContent() }}
+	context={{
+		share,
+		fitToContent: () => schematic?.fitToContent(),
+		exportPng: () => schematic?.exportPng()
+	}}
 />
 <Toaster />
 

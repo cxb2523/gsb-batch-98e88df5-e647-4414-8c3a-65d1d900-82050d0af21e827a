@@ -1,11 +1,13 @@
 import type { App } from '$lib/state.svelte';
+import type { CanvasEditor, SurfacePng } from '$lib/canvas';
 import { toasts } from '$lib/ui/toast/toasts.svelte';
 import { linkWarning } from '$lib/share';
 
 /**
  * What can be done to the drawing as a whole — save it, open one, hand over
- * the steps that made it — written once, so the toolbar and the command
- * palette do the same thing and report it the same way.
+ * the steps that made it, export the canvas as an image — written once, so
+ * the toolbar and the command palette do the same thing and report it the
+ * same way.
  */
 
 export function saveToFile(app: App): void {
@@ -109,4 +111,45 @@ export function clearAndReport(app: App): void {
 export async function copyStepsAndReport(app: App): Promise<void> {
 	const count = await copySteps(app);
 	if (count !== null) toasts.show(`Copied ${count} step${count === 1 ? '' : 's'}`);
+}
+
+/** Download a Blob through a temporary anchor, then release its object URL. */
+function downloadBlob(blob: Blob, filename: string): void {
+	const url = URL.createObjectURL(blob);
+	const link = document.createElement('a');
+	link.href = url;
+	link.download = filename;
+	link.click();
+	// Same deferred revoke as saveToFile: revoking in the same turn races the
+	// download start in some browsers (Safari notably).
+	setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+/**
+ * Export the editor's stacked layers as one PNG and hand it to the browser as
+ * a download.
+ *
+ * The pixel composition, the dpr snapshot and all temporary-resource cleanup
+ * live in `LayeredSurface`; this is the document-level entry the File menu and
+ * command palette share with everything else here. Any failure is reported on
+ * the app notice rather than escaping as an uncaught rejection.
+ */
+export async function exportPngAndReport(editor: CanvasEditor | null, app: App): Promise<void> {
+	if (!editor) {
+		app.notice = 'The canvas is not ready to export yet.';
+		return;
+	}
+	let result: SurfacePng | null;
+	try {
+		result = await editor.exportPngSnapshot();
+	} catch (cause) {
+		app.notice = `Could not export the PNG. ${cause instanceof Error ? cause.message : String(cause)}`;
+		return;
+	}
+	if (!result) {
+		app.notice = 'Nothing to export: the canvas has no visible size.';
+		return;
+	}
+	downloadBlob(result.blob, 'circuit.png');
+	toasts.show(`Exported PNG · ${result.width}×${result.height} px`);
 }

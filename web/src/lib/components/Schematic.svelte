@@ -40,6 +40,7 @@
 	import { routeWire } from '$lib/schematic/route';
 	import { Pressable, TextInput } from '$lib/ui';
 	import { parseTrace } from '$lib/trace';
+	import { exportPngAndReport } from '$lib/document';
 	import { junctionDots } from '$lib/schematic/nets';
 	import { buildSceneItems, buildSnapTargets } from '$lib/schematic/scene';
 	import { drawnText } from '$lib/schematic/appearance';
@@ -773,6 +774,16 @@
 
 	export function fitToContent() {
 		editor?.fit();
+	}
+
+	/**
+	 * Export the stacked canvas as a PNG download. The toolbar and command
+	 * palette reach this through the component handle, the same way they reach
+	 * fitToContent; all compositing and lifecycle handling is in the canvas
+	 * layer, and the report/download lives in `$lib/document`.
+	 */
+	export function exportPng() {
+		void exportPngAndReport(editor, app);
 	}
 
 	/** Input types that take typing, as opposed to a click (a checkbox, a slider). */
