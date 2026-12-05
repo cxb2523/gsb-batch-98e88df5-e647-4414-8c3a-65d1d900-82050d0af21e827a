@@ -40,8 +40,19 @@ def set_visible_camera_index(_state, value):
         source.lichtfeld_training.capture_preview_index = value
 
 
+def scene_pointer(scene):
+    """Pointer of a live Scene wrapper; None once the datablock was removed."""
+    try:
+        return scene.as_pointer()
+    except ReferenceError:
+        return None
+
+
 def camera_pending(scene):
-    return scene.as_pointer() in _pending
+    # Callers (panel draw, operators, external drivers) can hold a preview
+    # reference after the scene was removed; never raise through a dead RNA.
+    key = scene_pointer(scene)
+    return key is not None and key in _pending
 
 
 def clear_pending():
@@ -156,7 +167,9 @@ def remove_camera(scene, camera=None):
 
 
 def remove(scene):
-    _pending.pop(scene.as_pointer(), None)
+    key = scene_pointer(scene)
+    if key is not None:
+        _pending.pop(key, None)
     remove_camera(scene)
     bpy.data.scenes.remove(scene)
 
@@ -254,6 +267,7 @@ def camera_steps(source, preview, key, token):
     """Replace only the owned camera/format, retaining the prepared scene and view."""
     from . import rig_edit
     camera = None
+    work = None
     try:
         # The preview can be closed, replaced or deleted before its queued turn.
         if source_scene(preview) != source:
@@ -261,13 +275,10 @@ def camera_steps(source, preview, key, token):
         settings = source.lichtfeld_training
         if settings.running or settings.job_directory:
             return
-        work = None
         while True:
             window = next((item for item in bpy.context.window_manager.windows if item.scene == preview), None)
             if (window is None or
                     source_scene(preview) != source or settings.running or settings.job_directory):
-                if work is not None:
-                    work.close()
                 return
             if rig_edit.render_busy(bpy.context):
                 yield ui_runtime.WAIT
@@ -298,14 +309,29 @@ def camera_steps(source, preview, key, token):
             preview['capture_camera_count'] = count
             preview['capture_excluded_count'] = excluded
             return
+        # Re-validate after the cooperative scan: closing the preview or deleting
+        # the source on another queued step must not reach RNA on dead objects.
+        if scene_pointer(preview) is None or source_scene(preview) != source:
+            return
         # No yield between camera allocation and commit/cleanup.
         previous = owned_camera(preview)
         preview.collection.objects.link(camera)
         # Keep an active camera throughout the swap so Blender stays in Camera view.
         preview.camera = camera
+        committed = camera
         camera = None
         if previous is not None:
             remove_camera(preview, previous)
+        # The link-before-unlink order can make Blender suffix the fresh object
+        # name (".001") when the new copy targets the same source as the old
+        # one. Reclaim the canonical name once the old owned copy is released so
+        # the temporary scene always carries exactly one canonically named camera.
+        desired_name = original.name + ' capture pose'
+        if committed.name != desired_name:
+            try:
+                committed.name = desired_name
+            except (ReferenceError, RuntimeError, TypeError):
+                pass
         capture_settings.apply_format(preview, value)
         preview['capture_camera_name'] = original.name
         preview[ORIGINAL_CAMERA] = original
@@ -330,6 +356,10 @@ def camera_steps(source, preview, key, token):
         # Closing a window or deleting a scene invalidates its pending update.
         return
     finally:
+        # Release a suspended cooperative scan when this action is cancelled
+        # (history/load/shutdown) so no iterator or partially built copy lingers.
+        if work is not None:
+            work.close()
         if camera is not None:
             data = camera.data
             bpy.data.objects.remove(camera, do_unlink=True)
@@ -692,6 +722,24 @@ def read_test_samples(root):
     return None
 
 
+def preview_view_gate(preview):
+    """Refresh-safe included/excluded counts and the dataset minimum-views gate.
+
+    The single test render is deliberately a one-view check and stays enabled;
+    this gate describes only the multi-view dataset capture contract.
+    """
+    try:
+        total = int(preview.get('capture_camera_count', 0) or 0)
+        excluded = int(preview.get('capture_excluded_count', 0) or 0)
+    except (ReferenceError, TypeError, ValueError, AttributeError):
+        total, excluded = 0, 0
+    included = max(0, total - excluded)
+    message = (f'Include at least {capture_settings.MIN_VIEWS} cameras to capture.'
+               if total > 0 and included < capture_settings.MIN_VIEWS else '')
+    return {'total': total, 'excluded': excluded, 'included': included,
+            'minimum': capture_settings.MIN_VIEWS, 'blocked': bool(message), 'message': message}
+
+
 def draw(layout, context, source, *, width=None):
     from . import draw_capture_format, draw_capture_overrides
     s = source.lichtfeld_training
@@ -713,15 +761,18 @@ def draw(layout, context, source, *, width=None):
             wrapped(box, ', '.join(names))
     total = context.scene.get('capture_camera_count', 0)
     excluded = context.scene.get('capture_excluded_count', 0)
+    gate = preview_view_gate(context.scene)
     if camera_pending(context.scene):
         box.label(text='Updating cameras…')
     elif excluded:
         included = total - excluded
         wrapped(box, f"{included:,} included · {excluded:,} excluded")
-        if included < capture_settings.MIN_VIEWS:
-            wrapped(box, f'Include at least {capture_settings.MIN_VIEWS} cameras to capture.')
+        if gate['blocked']:
+            wrapped(box, gate['message'])
     else:
         wrapped(box, f"{total:,} cameras, in name order")
+        if gate['blocked']:
+            wrapped(box, gate['message'])
     if camera and camera.get(CAMERA_EXCLUDED):
         box.label(text='Excluded from capture')
         box.operator('lichtfeld.toggle_capture_camera', text='Include again')
