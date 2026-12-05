@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "lichtfeld_training"
+version = "0.1.0-beta.2"
+name = "LichtFeld"
+tagline = "Train Gaussian splats and import your LichtFeld Portal assets"
+maintainer = "LichtFeld Contributors"
+type = "add-on"
+tags = ["Render", "Import-Export"]
+blender_version_min = "5.3.0"
+blender_version_max = "5.4.0"
+license = ["SPDX:GPL-3.0-or-later"]
+wheels = ["./wheels/lichtfeld_training_protocol-0.1.2-py3-none-any.whl"]
+
+[permissions]
+files = "Capture scenes, save training jobs, and import Portal splats"
+network = "Connect to Portal and download assets or runtime dependencies"
+clipboard = "Copy Portal sign-in codes and error details"

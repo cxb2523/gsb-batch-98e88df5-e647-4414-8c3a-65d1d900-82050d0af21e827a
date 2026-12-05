@@ -1,0 +1,90 @@
+name: Extension contracts and package
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+      NVIDIA_VISIBLE_DEVICES: void
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install protocol and numerical dependencies
+        run: python -m pip install "numpy>=2,<3" lichtfeld_training/wheels/lichtfeld_training_protocol-0.1.2-py3-none-any.whl
+      - name: Run CPU contracts
+        run: python -m unittest discover -s tests/blender -p "test_*.py"
+      - name: Run packaging contracts
+        run: python -m unittest discover -s tests/packaging -p "test_*.py"
+
+  package:
+    name: Build installable extension
+    needs: contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build source extension ZIP
+        run: python tools/package_blender_training.py --output dist
+      - name: Upload installable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: lichtfeld-training-extension
+          path: dist/lichtfeld_training-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lichtfeld-training-extension
+      - name: Publish tagged package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG is not the tip of main"
+            exit 1
+          fi
+          package="lichtfeld_training-${TAG#v}.zip"
+          if [[ ! -f "$package" ]]; then
+            echo "::error::Tag $TAG does not match the manifest version"
+            exit 1
+          fi
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "$package" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "LichtFeld for Blender ${TAG#v}" --generate-notes "${flags[@]}"
