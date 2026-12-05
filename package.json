@@ -1,0 +1,17 @@
+{
+  "name": "photoweaver-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PhotoWeaver: directly-openable single-page local image erasure workspace with independently verifiable mask / view / export modules and a scriptable window.PhotoWeaver entry.",
+  "scripts": {
+    "samples": "node tests/make-samples.mjs",
+    "serve": "node tests/serve.mjs",
+    "test:core": "node tests/make-samples.mjs && node tests/verify-core.mjs",
+    "test:browser": "node tests/verify-browser.mjs",
+    "test": "node tests/make-samples.mjs && node tests/verify-core.mjs && node tests/verify-browser.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

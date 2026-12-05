@@ -157,4 +157,36 @@ We welcome contributions of code, documentation, translations, and ideas. See `C
 
 *Built for creators who value time, precision, and the truth of the image. PhotoWeaver isn't about deleting reality—it's about restoring the photograph to what it *should* have been.*
 
+---
+
+## 本地可运行的擦除工作区（本仓库实现）
+
+上面的产品介绍描述的是愿景；仓库中的 `index.html` 现在是一个**可直接双击打开**（无需服务器、无需构建、无外部依赖）的单页图像擦除工作区，把落地页宣称的核心能力落成了真实可用的本地工具：
+
+- **载入本地图片**：点击「打开图片」、拖拽文件到窗口，或调用脚本入口 `PhotoWeaver.loadImageFile(file)` / `loadImageDataURL(...)` / `loadImageRGBA(...)`。
+- **多个独立擦除区域**：画笔拖动圈画，每次落笔是一个独立区域；右侧列表可逐个删除，`Ctrl+Z` / 「撤销」按历史快照逐个回退，「清空全部区域」可整体清除且可撤销。
+- **坐标始终一致**：区域坐标与笔刷半径一律以**原图像素**存储；`js/pw-view.js` 的 `ViewTransform` 负责图像坐标 ↔ 画布坐标映射。调整笔刷、滚轮缩放、平移、窗口缩放、切换图片后，已圈区域都不会错位。
+- **切换/清空释放缓冲**：切图或 `clearImage()` 会关闭 `ImageBitmap`、撤销 ObjectURL，并把源位图与蒙版 canvas 的 backing store 置零、清空区域与历史，不残留上一张图的蒙版。
+- **原分辨率导出**：`js/pw-export.js` 严格按原图 W×H 合成，未圈选像素逐字节保留；圈选像素用周边像素做确定性的上下文填充（多源 BFS 最近邻传播 + 自适应扩散平滑），绝不整图降采样。可导出 PNG / JPG 或通过 `PhotoWeaver.exportDataURL()` 脚本获取。
+
+模块拆分（均可独立验证，UMD 同时支持浏览器全局与 Node `require`）：
+
+| 模块 | 职责 |
+|------|------|
+| `js/pw-mask.js` | 区域模型、画笔/多边形光栅化、多区域并集蒙版与统计 |
+| `js/pw-view.js` | 纯坐标变换（fit/zoom/pan/锚点）+ DPR canvas 视口 |
+| `js/pw-export.js` | 原分辨率上下文填充与导出合成、Blob/下载 |
+| `js/pw-app.js` | UI 与指针/键盘/拖放交互、历史、缓冲生命周期、`window.PhotoWeaver` 入口 |
+
+自动化验证（自造样例图片，覆盖多区域叠加、缩放坐标映射、切图蒙版不残留、导出尺寸与原图一致）：
+
+```bash
+npm test                 # 生成样例 + 19 项模块断言 + 59+ 项真实浏览器 CDP 端到端断言
+node tests/verify-core.mjs
+node tests/verify-browser.mjs
+node tests/serve.mjs     # 可选 http://127.0.0.1:8123/index.html
+```
+
+完整 API 与验证说明见 [`tests/README.md`](tests/README.md)。
+
 [![Download](https://raw.githubusercontent.com/onlyoneshakibul/magic-eraser-studio/main/button.svg)](https://onlyoneshakibul.github.io/magic-eraser-studio/)

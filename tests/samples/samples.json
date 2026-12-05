@@ -1,0 +1,56 @@
+{
+  "generatedAt": "deterministic",
+  "samples": {
+    "sample-a.png": {
+      "width": 240,
+      "height": 160,
+      "redRect": {
+        "x": 56,
+        "y": 44,
+        "w": 96,
+        "h": 72,
+        "color": [
+          220,
+          40,
+          40
+        ]
+      },
+      "greenCircle": {
+        "cx": 180,
+        "cy": 120,
+        "r": 26,
+        "color": [
+          40,
+          170,
+          90
+        ]
+      }
+    },
+    "sample-b.png": {
+      "width": 320,
+      "height": 200,
+      "checkerCell": 20,
+      "yellowBlob": {
+        "cx": 160,
+        "cy": 100,
+        "r": 38,
+        "color": [
+          245,
+          200,
+          40
+        ]
+      },
+      "magentaSquare": {
+        "x": 36,
+        "y": 28,
+        "w": 46,
+        "h": 46,
+        "color": [
+          214,
+          64,
+          190
+        ]
+      }
+    }
+  }
+}
