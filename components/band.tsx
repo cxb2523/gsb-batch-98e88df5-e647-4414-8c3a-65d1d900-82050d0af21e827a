@@ -1,6 +1,7 @@
+"use client";
 import * as THREE from "three";
-import { use, useEffect, useRef, useState } from "react";
-import { useFrame, ReactThreeFiber } from "@react-three/fiber";
+import { useEffect, useRef, useState } from "react";
+import { useFrame, useThree, ReactThreeFiber } from "@react-three/fiber";
 import { useGLTF } from "@react-three/drei";
 import {
   BallCollider,
@@ -39,26 +40,78 @@ export type BadgeArt = {
   backText?: string;
 };
 
-// `use()` needs the same promise on every render, so each load and drawing is made once per input.
-const cache = new Map<string, Promise<unknown>>();
-const once = <T,>(key: string, make: () => Promise<T>) => {
-  if (!cache.has(key)) cache.set(key, make());
-  return cache.get(key) as Promise<T>;
-};
+/* ---------------------------------------------------------------------------
+ * Runtime composition cache with a controllable lifecycle.
+ *
+ * The cache is keyed by the exact input each texture depends on (the card skin
+ * depends on every card field; the lanyard print only on fabric + logo), so
+ * switching configs never reuses the wrong pixels and identical configs share
+ * one composed entry without redrawing.
+ *
+ * Entries are *leased* by the Band component:
+ *  - `resolve` memoises a composition (and dedupes concurrent jobs per key);
+ *  - when the committed pair changes, the previous pair's CanvasTextures are
+ *    `dispose()`d (GPU memory freed) while their canvases/entries stay memoised
+ *    so A -> B -> A reuses the very same texture object with no redraw (three
+ *    re-uploads the retained canvas on the next render);
+ *  - `invalidate*` / `clear` dispose and drop entries entirely, making the
+ *    old canvases eligible for GC; `clear` is also the unmount teardown.
+ * ------------------------------------------------------------------------- */
+
+export type BadgeTextureKind = "card" | "lanyard";
+
+/**
+ * Stable cache key for one texture kind. Defaults are normalised the same way
+ * the painters apply them (`title`/`backText` fall back to `role`), so
+ * equivalent inputs always share one entry.
+ */
+export function badgeArtKey(kind: BadgeTextureKind, art: BadgeArt): string {
+  const title = art.title ?? art.role;
+  const backText = art.backText ?? art.role;
+  const fields =
+    kind === "card"
+      ? [art.cardBackground, art.logo, art.photo, art.name, art.role, title, backText]
+      : [art.lanyardFabric, art.logo];
+  return `${kind}:${JSON.stringify(fields)}`;
+}
 
 type Img = HTMLImageElement | null;
-// A missing or broken image just leaves its layer out.
-const loadImage = (src?: string): Promise<Img> =>
-  src
-    ? once(src, () => {
-        const img = new Image();
-        img.src = src;
-        return img.decode().then(
-          () => img,
-          () => (console.warn(`Badge: could not load ${src}`), null),
-        );
-      })
-    : Promise.resolve(null);
+
+/**
+ * Per-source image decoder with in-flight deduplication. A missing or broken
+ * image resolves to `null` after the existing warning instead of rejecting, so
+ * one bad layer can never block the whole composed texture.
+ */
+class ImageStore {
+  private jobs = new Map<string, Promise<Img>>();
+
+  load(src?: string): Promise<Img> {
+    if (!src) return Promise.resolve(null);
+    const existing = this.jobs.get(src);
+    if (existing) return existing;
+    const job = (async () => {
+      const img = new Image();
+      img.src = src;
+      try {
+        await img.decode();
+        return img;
+      } catch {
+        console.warn(`Badge: could not load ${src}`);
+        return null;
+      }
+    })();
+    this.jobs.set(src, job);
+    return job;
+  }
+
+  /** Drop decoded image references (the browser HTTP cache still serves files). */
+  clear() {
+    this.jobs.clear();
+  }
+}
+
+/** Shared decoder store used by the composition helpers and the cache. */
+export const badgeImages = new ImageStore();
 
 function canvas2d(width: number, height: number) {
   const canvas = Object.assign(document.createElement("canvas"), {
@@ -271,58 +324,66 @@ async function cssFont(variable: string, weights: number[]) {
   return family;
 }
 
-const cardSkin = ({
-  cardBackground,
-  logo,
-  photo,
-  name,
-  role,
-  title = role,
-  backText = role,
-}: BadgeArt) =>
-  once(`card:${JSON.stringify([cardBackground, logo, photo, name, role, title, backText])}`, async () => {
-    const [[bg, logoImg, photoImg], anton, poppins] = await Promise.all([
-      Promise.all([cardBackground, logo, photo].map(loadImage)),
-      cssFont("--font-anton", [400]),
-      cssFont("--font-poppins", [400, 700]),
-    ]);
+export type ComposedArt = {
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+};
 
-    const ctx = canvas2d(SIDE_W * 2, SIDE_H);
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, SIDE_W * 2, SIDE_H);
-    cover(ctx, bg, 0, 0, SIDE_W, SIDE_H);
-    cover(ctx, bg, SIDE_W, 0, SIDE_W, SIDE_H);
+type ImageLoader = (src?: string) => Promise<Img>;
 
-    // Front, back to front. Clipped, or the ribbons would run onto the back.
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, 0, SIDE_W, SIDE_H);
-    ctx.clip();
-    dots(ctx);
-    headline(ctx, title, anton);
-    ribbon(ctx, logoImg, 0.585 * SIDE_H, -0.085, ["#050505", "#3d3d3d"], 0.3); // behind the photo
-    contain(ctx, photoImg, 0.18 * SIDE_W, 0.16 * SIDE_H, 0.84 * SIDE_W, 0.84 * SIDE_H, 1);
-    ribbon(ctx, logoImg, 0.76 * SIDE_H, 0.21, ["#3d3d3d", "#050505"], 0.75); // in front of it
-    namePlate(ctx, name, role, poppins);
-    ctx.restore();
+/**
+ * Draws the two-sided card skin into a fresh canvas and wraps it in a CanvasTexture.
+ * Every call gets its own canvas, so two in-flight switches can never paint over
+ * each other. Image failures degrade their layer to empty and warn; they do not
+ * reject, so the whole texture is always produced.
+ */
+export async function composeCardSkin(
+  art: BadgeArt,
+  load: ImageLoader = badgeImages.load.bind(badgeImages),
+): Promise<ComposedArt> {
+  const { cardBackground, logo, photo, name, role, title = role, backText = role } = art;
+  const [[bg, logoImg, photoImg], anton, poppins] = await Promise.all([
+    Promise.all([cardBackground, logo, photo].map(load)),
+    cssFont("--font-anton", [400]),
+    cssFont("--font-poppins", [400, 700]),
+  ]);
 
-    // Back
-    contain(ctx, logoImg, 1.12 * SIDE_W, 0.4 * SIDE_H, 0.76 * SIDE_W, 0.2 * SIDE_H);
-    text(ctx, backText, 1.5 * SIDE_W, 0.86 * SIDE_H, {
-      font: poppins,
-      weight: 700,
-      size: 0.045 * SIDE_H,
-      maxWidth: 0.9 * SIDE_W,
-      align: "center",
-    });
+  const ctx = canvas2d(SIDE_W * 2, SIDE_H);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, SIDE_W * 2, SIDE_H);
+  cover(ctx, bg, 0, 0, SIDE_W, SIDE_H);
+  cover(ctx, bg, SIDE_W, 0, SIDE_W, SIDE_H);
 
-    const t = new THREE.CanvasTexture(ctx.canvas);
-    t.flipY = false; // glTF UV convention
-    t.repeat.y = 1 / CARD_V;
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 16;
-    return t;
+  // Front, back to front. Clipped, or the ribbons would run onto the back.
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, SIDE_W, SIDE_H);
+  ctx.clip();
+  dots(ctx);
+  headline(ctx, title, anton);
+  ribbon(ctx, logoImg, 0.585 * SIDE_H, -0.085, ["#050505", "#3d3d3d"], 0.3); // behind the photo
+  contain(ctx, photoImg, 0.18 * SIDE_W, 0.16 * SIDE_H, 0.84 * SIDE_W, 0.84 * SIDE_H, 1);
+  ribbon(ctx, logoImg, 0.76 * SIDE_H, 0.21, ["#3d3d3d", "#050505"], 0.75); // in front of it
+  namePlate(ctx, name, role, poppins);
+  ctx.restore();
+
+  // Back
+  contain(ctx, logoImg, 1.12 * SIDE_W, 0.4 * SIDE_H, 0.76 * SIDE_W, 0.2 * SIDE_H);
+  text(ctx, backText, 1.5 * SIDE_W, 0.86 * SIDE_H, {
+    font: poppins,
+    weight: 700,
+    size: 0.045 * SIDE_H,
+    maxWidth: 0.9 * SIDE_W,
+    align: "center",
   });
+
+  const t = new THREE.CanvasTexture(ctx.canvas);
+  t.flipY = false; // glTF UV convention
+  t.repeat.y = 1 / CARD_V;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 16;
+  return { canvas: ctx.canvas, texture: t };
+}
 
 // Lanyard print: its width runs along the band (left edge toward the neck) and it repeats 3x.
 // The fabric is mirrored in the right half so the repeats join without a seam, and the logo stays
@@ -330,27 +391,275 @@ const cardSkin = ({
 const PRINT_W = 1024;
 const PRINT_H = 256;
 
-const lanyardPrint = ({ lanyardFabric, logo }: BadgeArt) =>
-  once(`lanyard:${JSON.stringify([lanyardFabric, logo])}`, async () => {
-    const [fabric, logoImg] = await Promise.all([lanyardFabric, logo].map(loadImage));
+/** Draws the lanyard print into a fresh canvas and wraps it in a repeating CanvasTexture. */
+export async function composeLanyardPrint(
+  art: BadgeArt,
+  load: ImageLoader = badgeImages.load.bind(badgeImages),
+): Promise<ComposedArt> {
+  const { lanyardFabric, logo } = art;
+  const [fabric, logoImg] = await Promise.all([lanyardFabric, logo].map(load));
 
-    const ctx = canvas2d(PRINT_W, PRINT_H);
-    ctx.fillStyle = "#111";
-    ctx.fillRect(0, 0, PRINT_W, PRINT_H);
-    cover(ctx, fabric, 0, 0, PRINT_W / 2, PRINT_H, 1.4);
-    ctx.save();
-    ctx.translate(PRINT_W, 0);
-    ctx.scale(-1, 1);
-    cover(ctx, fabric, 0, 0, PRINT_W / 2, PRINT_H, 1.4);
-    ctx.restore();
-    contain(ctx, logoImg, 0.03 * PRINT_W, 0.2 * PRINT_H, 0.57 * PRINT_W, 0.6 * PRINT_H);
+  const ctx = canvas2d(PRINT_W, PRINT_H);
+  ctx.fillStyle = "#111";
+  ctx.fillRect(0, 0, PRINT_W, PRINT_H);
+  cover(ctx, fabric, 0, 0, PRINT_W / 2, PRINT_H, 1.4);
+  ctx.save();
+  ctx.translate(PRINT_W, 0);
+  ctx.scale(-1, 1);
+  cover(ctx, fabric, 0, 0, PRINT_W / 2, PRINT_H, 1.4);
+  ctx.restore();
+  contain(ctx, logoImg, 0.03 * PRINT_W, 0.2 * PRINT_H, 0.57 * PRINT_W, 0.6 * PRINT_H);
 
-    const t = new THREE.CanvasTexture(ctx.canvas);
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 16;
-    return t;
-  });
+  const t = new THREE.CanvasTexture(ctx.canvas);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 16;
+  return { canvas: ctx.canvas, texture: t };
+}
+
+/** One memoised composition result. The cache owns the entry; the component leases it. */
+export interface BadgeArtEntry {
+  key: string;
+  kind: BadgeTextureKind;
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+  /**
+   * True while `texture.dispose()` has been called for the current attachment
+   * cycle. A disposed CanvasTexture stays reusable: three.js drops only its GPU
+   * object and re-uploads from the retained canvas on the next render, which
+   * is what makes A -> B -> A reuse cheap (no redraw).
+   */
+  released: boolean;
+  /** How many times this exact input has been composed in the current cache generation. */
+  draws: number;
+}
+
+export interface BadgeArtSnapshotEntry {
+  key: string;
+  kind: BadgeTextureKind;
+  textureUuid: string;
+  released: boolean;
+  draws: number;
+  canvasWidth: number;
+  canvasHeight: number;
+}
+
+/**
+ * Input-keyed lifecycle cache for the card skin and lanyard print.
+ *
+ * - `resolve` memoises by the full input key: identical configs get the same
+ *   entry/texture and never redraw; concurrent calls for one key share one job.
+ * - `release` disposes an entry's GPU texture when it leaves the materials but
+ *   keeps the entry and canvas memoised for instant reuse.
+ * - `invalidateKey` / `invalidateArt` dispose and drop one entry, so its canvas
+ *   becomes GC-eligible.
+ * - `clear` disposes and drops every entry (and decoded images); used by the
+ *   page's "clear cache & redraw" action and by Band's unmount teardown.
+ */
+export class BadgeArtCache {
+  private entries = new Map<string, BadgeArtEntry>();
+  private jobs = new Map<string, Promise<BadgeArtEntry>>();
+  private drawCounts = new Map<string, number>();
+
+  key(kind: BadgeTextureKind, art: BadgeArt): string {
+    return badgeArtKey(kind, art);
+  }
+
+  has(kind: BadgeTextureKind, art: BadgeArt): boolean {
+    return this.entries.has(this.key(kind, art));
+  }
+
+  get(kind: BadgeTextureKind, art: BadgeArt): BadgeArtEntry | undefined {
+    return this.entries.get(this.key(kind, art));
+  }
+
+  drawCount(kind: BadgeTextureKind, art: BadgeArt): number {
+    return this.drawCounts.get(this.key(kind, art)) ?? 0;
+  }
+
+  /**
+   * Returns the cached entry for the input, composing it on first use. Never
+   * rejects for an image failure (those layers degrade and warn); unexpected
+   * drawing errors propagate to the caller.
+   */
+  resolve(kind: BadgeTextureKind, art: BadgeArt): Promise<BadgeArtEntry> {
+    const key = this.key(kind, art);
+    const hit = this.entries.get(key);
+    if (hit) return Promise.resolve(hit);
+    const inFlight = this.jobs.get(key);
+    if (inFlight) return inFlight;
+
+    this.drawCounts.set(key, (this.drawCounts.get(key) ?? 0) + 1);
+    const draws = this.drawCounts.get(key) ?? 1;
+    const compose = kind === "card" ? composeCardSkin : composeLanyardPrint;
+    const job = compose(art, badgeImages.load.bind(badgeImages))
+      .then(({ canvas, texture }) => {
+        const entry: BadgeArtEntry = { key, kind, canvas, texture, released: false, draws };
+        this.entries.set(key, entry);
+        return entry;
+      })
+      .finally(() => {
+        this.jobs.delete(key);
+      });
+    this.jobs.set(key, job);
+    return job;
+  }
+
+  /** Dispose an entry's GPU texture once per release cycle; the memoised entry remains. */
+  release(entry: BadgeArtEntry): void {
+    if (entry.released) return;
+    entry.texture.dispose();
+    entry.released = true;
+  }
+
+  /** Mark an entry as attached again; a previously disposed texture is re-uploaded. */
+  retain(entry: BadgeArtEntry): void {
+    entry.released = false;
+  }
+
+  /** Dispose and drop one entry by key. Returns whether it existed. */
+  invalidateKey(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (!entry) return false;
+    this.release(entry);
+    this.entries.delete(key);
+    this.drawCounts.delete(key);
+    return true;
+  }
+
+  /** Dispose and drop one entry for a kind + art combination. */
+  invalidateArt(kind: BadgeTextureKind, art: BadgeArt): boolean {
+    return this.invalidateKey(this.key(kind, art));
+  }
+
+  /** Dispose and drop every memoised entry plus decoded-image references. */
+  clear(): void {
+    for (const entry of this.entries.values()) this.release(entry);
+    this.entries.clear();
+    this.drawCounts.clear();
+    badgeImages.clear();
+  }
+
+  /** Human/tool readable state for diagnostics and automated lifecycle checks. */
+  snapshot(): BadgeArtSnapshotEntry[] {
+    return [...this.entries.values()].map((e) => ({
+      key: e.key,
+      kind: e.kind,
+      textureUuid: e.texture.uuid,
+      released: e.released,
+      draws: e.draws,
+      canvasWidth: e.canvas.width,
+      canvasHeight: e.canvas.height,
+    }));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+/** Process-wide singleton: the cache the Band component and the page controls share. */
+export const badgeArtCache = new BadgeArtCache();
+
+/** External invalidation entry point: dispose and release every composed texture. */
+export function invalidateBadgeArt(): void {
+  badgeArtCache.clear();
+}
+
+/** Diagnostic handle exposed on `window.__BADGE_ART__` for runtime inspection/verification. */
+export interface BadgeArtDebugHandle {
+  cache: BadgeArtCache;
+  invalidate: () => void;
+  /** Full teardown: dispose every held texture and clear the cache (same as Band unmount). */
+  disposeAll: () => void;
+  THREE: typeof THREE;
+  /** The live R3F scene, so verification can inspect material maps / GL state. */
+  scene: THREE.Scene | null;
+  /** UUIDs of the textures currently passed as the card/lanyard material maps. */
+  attached: { card: string | null; lanyard: string | null };
+}
+
+declare global {
+  interface Window {
+    __BADGE_ART__?: BadgeArtDebugHandle;
+  }
+}
+
+type BadgePair = { card: BadgeArtEntry; lanyard: BadgeArtEntry };
+
+/**
+ * Resolves the card skin and lanyard print for the active config as one pair and
+ * owns their lifecycle:
+ *
+ * - A monotonic generation token means only the latest selection may commit: if
+ *   the user switches again while earlier images are still decoding, stale
+ *   compositions are dropped and can never paint old pixels or attach a
+ *   mismatched texture.
+ * - After a new pair commits, the previous pair's textures are disposed while
+ *   its entries stay cached for reuse.
+ * - On unmount the whole cache is cleared, releasing the textures on the model.
+ */
+function useBadgeArtwork(art: BadgeArt, invalidateNonce: number) {
+  const [pair, setPair] = useState<BadgePair | null>(null);
+  const committed = useRef<BadgePair | null>(null);
+  const generation = useRef(0);
+
+  // Stable value-only keys: `art` is a fresh object on every Band render (hover/drag
+  // state), but resolution must only re-run when an actual input changes.
+  const cardKey = badgeArtCache.key("card", art);
+  const lanyardKey = badgeArtCache.key("lanyard", art);
+
+  useEffect(() => {
+    const seq = ++generation.current;
+    let cancelled = false;
+    Promise.all([
+      badgeArtCache.resolve("card", art),
+      badgeArtCache.resolve("lanyard", art),
+    ])
+      .then(([card, lanyard]) => {
+        // A newer selection (or unmount) won the race: never commit stale art.
+        if (cancelled || seq !== generation.current) return;
+        setPair({ card, lanyard });
+      })
+      .catch((err: unknown) => {
+        // Image failures already degrade their layer and warn inside the loader;
+        // reaching here means composition itself failed — keep the previous pair.
+        console.error("Badge: artwork composition failed", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // `art` is captured for the render whose keys changed; its fields equal those keys.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cardKey, lanyardKey, invalidateNonce]);
+
+  // Swap lifecycle, after React/R3F has applied the new maps: dispose the pair that
+  // just left the materials, retain the pair now attached.
+  useEffect(() => {
+    if (!pair) return;
+    const prev = committed.current;
+    if (prev && prev !== pair) {
+      badgeArtCache.release(prev.card);
+      badgeArtCache.release(prev.lanyard);
+    }
+    badgeArtCache.retain(pair.card);
+    badgeArtCache.retain(pair.lanyard);
+    committed.current = pair;
+  }, [pair]);
+
+  // Unmount: release the textures currently on the model and every memoised composition.
+  useEffect(() => {
+    return () => {
+      committed.current = null;
+      badgeArtCache.clear();
+    };
+  }, []);
+
+  return {
+    cardTexture: pair?.card.texture ?? null,
+    lanyardTexture: pair?.lanyard.texture ?? null,
+  };
+}
 
 // The band is a solid 3D strip rebuilt every frame, so it can twist with the card and loop through
 // the ring. Samples run from the stitched end of the loop, around the ring, then up the rope.
@@ -550,10 +859,13 @@ function updateRibbon(
 export default function Band({
   maxSpeed = 50,
   minSpeed = 10,
+  invalidateNonce = 0,
   ...art
 }: {
   maxSpeed?: number;
   minSpeed?: number;
+  /** Bump this number after calling invalidateBadgeArt() to force a fresh composition. */
+  invalidateNonce?: number;
 } & BadgeArt) {
   const fixed = useRef<RapierRigidBody>(null!);
   const j1 = useRef<RapierRigidBody>(null!);
@@ -562,6 +874,8 @@ export default function Band({
 
   const card = useRef<RapierRigidBody>(null!);
   const model = useRef<THREE.Group>(null!);
+  const cardMaterial = useRef<THREE.MeshPhysicalMaterial | null>(null);
+  const lanyardMaterial = useRef<THREE.MeshStandardMaterial | null>(null);
   const twist = useRef(0);
   const [ribbon] = useState(createRibbon);
   const vec = new THREE.Vector3();
@@ -570,9 +884,51 @@ export default function Band({
   const [dragged, drag] = useState<THREE.Vector3 | false>(false);
   const [hovered, hover] = useState(false);
 
-  const skin = use(cardSkin(art));
-  const texture = use(lanyardPrint(art));
+  const { cardTexture: skin, lanyardTexture: texture } = useBadgeArtwork(art, invalidateNonce);
+  const scene = useThree((state) => state.scene);
   const { nodes, materials } = useGLTF("/assets/3d/card.glb");
+
+  // The materials first mount without a map and receive the composed CanvasTexture once the
+  // async composition commits (and again on every config switch). The CanvasTexture uploads
+  // itself (its version is bumped at construction and on re-attach), but explicitly refreshing
+  // the material guarantees the shader program is rebuilt with the map define on the next frame,
+  // so a switch can never leave the model showing the map-less white material or a stale program.
+  useEffect(() => {
+    const material = cardMaterial.current;
+    if (material && skin) material.needsUpdate = true;
+  }, [skin]);
+
+  useEffect(() => {
+    const material = lanyardMaterial.current;
+    if (material && texture) material.needsUpdate = true;
+  }, [texture]);
+
+  // Runtime handle for lifecycle inspection / external invalidation (verification tooling).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handle: BadgeArtDebugHandle = {
+      cache: badgeArtCache,
+      invalidate: invalidateBadgeArt,
+      disposeAll: () => badgeArtCache.clear(),
+      THREE,
+      scene,
+      attached: { card: skin?.uuid ?? null, lanyard: texture?.uuid ?? null },
+    };
+    window.__BADGE_ART__ = handle;
+    return () => {
+      if (window.__BADGE_ART__ === handle) delete window.__BADGE_ART__;
+    };
+    // The handle object is created once; `attached` is kept in sync by the effect below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep the handle's `attached` view in sync with the maps actually on the materials.
+  useEffect(() => {
+    const handle = window.__BADGE_ART__;
+    if (handle) {
+      handle.attached = { card: skin?.uuid ?? null, lanyard: texture?.uuid ?? null };
+    }
+  }, [skin, texture]);
 
   const [curve] = useState(
     () =>
@@ -722,6 +1078,7 @@ export default function Band({
             {/* @ts-expect-error geometry/map are not declared? */}
             <mesh geometry={nodes.card.geometry}>
               <meshPhysicalMaterial
+                ref={cardMaterial}
                 map={skin}
                 clearcoat={1}
                 clearcoatRoughness={0.15}
@@ -749,7 +1106,7 @@ export default function Band({
         </RigidBody>
       </group>
       <mesh geometry={ribbon} frustumCulled={false}>
-        <meshStandardMaterial map={texture} />
+        <meshStandardMaterial ref={lanyardMaterial} map={texture} />
       </mesh>
     </>
   );
